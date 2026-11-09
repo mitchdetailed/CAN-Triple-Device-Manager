@@ -28,8 +28,19 @@ extern "C" {
 
 #define SCRIPT_MAGIC              0x43535443u
 
+#if defined(CT_TARGET_STM32)
+#define SCRIPT_FRAMES                 0
 #define SCRIPT_BYTECODE_VERSION       1u
+#else
+#define SCRIPT_FRAMES                 1
+
+#define SCRIPT_BYTECODE_VERSION       3u
+#endif
 #define SCRIPT_MIN_SUPPORTED_VERSION  1u
+
+#define SCRIPT_VERSION_FRAMES         2u
+
+#define SCRIPT_VERSION_TABLES         3u
 
 #define SCRIPT_NUM_REGS           64u
 #define SCRIPT_NUM_STATE          64u
@@ -41,6 +52,13 @@ extern "C" {
 #define SCRIPT_COST_HEAVY         8u
 
 #define SCRIPT_COST_DIVIDE        4u
+
+#define SCRIPT_FRAME_OP_COUNT     16u
+#define SCRIPT_FRAME_OP_COSTS_INIT {                                           \
+         \
+    2, 2, 3, 2, 2, 2, 2, 2,                                                    \
+                        \
+    3, 32, 2, 8, 1, 1, 1, 1 }
 
 #define SCRIPT_CYCLE_CEILING      170000u
 
@@ -63,7 +81,22 @@ enum {
     SCRIPT_OP_JNZ      = 0x28,
     SCRIPT_OP_HALT     = 0x2F,
 
+    SCRIPT_OP_RXCOUNT  = 0x40,
+    SCRIPT_OP_RXBYTE   = 0x41,
+    SCRIPT_OP_RXBITS   = 0x42,
+    SCRIPT_OP_RXID     = 0x43,
+    SCRIPT_OP_RXLEN    = 0x44,
+    SCRIPT_OP_RXPOP    = 0x45,
+    SCRIPT_OP_RXLOST   = 0x46,
+    SCRIPT_OP_TXBYTE   = 0x47,
+    SCRIPT_OP_TXBITS   = 0x48,
+    SCRIPT_OP_TXSEND   = 0x49,
+    SCRIPT_OP_TXCLEAR  = 0x4A,
+
+    SCRIPT_OP_TABLE    = 0x4B,
 };
+#define SCRIPT_OP_FRAME_FIRST     0x40u
+#define SCRIPT_OP_FRAME_LAST      0x4Bu
 
 typedef struct {
     uint8_t  op;
@@ -87,12 +120,62 @@ typedef struct {
     uint32_t entry_tick;
     uint32_t entry_rx;
     uint32_t entry_tx;
-    uint32_t reserved;
+    uint32_t links;
 } ScriptHeader;
 
 SCRIPT_STATIC_ASSERT(sizeof(ScriptHeader) == 32, "ScriptHeader must be 32 bytes");
 
 #define SCRIPT_MIN_IMAGE_BYTES (sizeof(ScriptHeader) + SCRIPT_INSTR_SIZE)
+
+#define SCRIPT_MAX_LINKS          16u
+#define SCRIPT_MAX_DEPTH          32u
+#define SCRIPT_DEFAULT_DEPTH      8u
+#define SCRIPT_FRAME_BYTES_MAX    64u
+#define SCRIPT_FRAME_POOL_MAX     8192u
+#define SCRIPT_MAX_SENDS          8u
+#define SCRIPT_LINK_HEADER_BYTES  8u
+#define SCRIPT_SLOT_HEADER_BYTES  8u
+
+enum {
+    SCRIPT_LINK_RX = 1,
+    SCRIPT_LINK_TX = 2,
+};
+
+typedef struct {
+    uint16_t msg;
+    uint8_t  kind;
+    uint8_t  depth;
+    uint8_t  bytes;
+    uint8_t  reserved[3];
+} ScriptLink;
+
+SCRIPT_STATIC_ASSERT(sizeof(ScriptLink) == 8, "ScriptLink must be 8 bytes");
+
+#define SCRIPT_FIELD_START_SHIFT  8u
+#define SCRIPT_FIELD_LEN_SHIFT    17u
+#define SCRIPT_FIELD_MOTOROLA     (1u << 22)
+#define SCRIPT_FIELD_SIGNED       (1u << 23)
+
+#define SCRIPT_FIELD(link, start, length, flags)                               \
+    ((uint32_t)(link) | ((uint32_t)(start) << SCRIPT_FIELD_START_SHIFT)        \
+     | ((uint32_t)((length) - 1u) << SCRIPT_FIELD_LEN_SHIFT) | (uint32_t)(flags))
+#define SCRIPT_FIELD_LINK(imm)    ((imm) & 0xFFu)
+#define SCRIPT_FIELD_START(imm)   (((imm) >> SCRIPT_FIELD_START_SHIFT) & 0x1FFu)
+#define SCRIPT_FIELD_LENGTH(imm)  ((((imm) >> SCRIPT_FIELD_LEN_SHIFT) & 0x1Fu) + 1u)
+
+#define SCRIPT_TABLE_INDEX_SHIFT  8u
+#define SCRIPT_TABLE_IMM(index, zreg)                                          \
+    ((uint32_t)(zreg) | ((uint32_t)(index) << SCRIPT_TABLE_INDEX_SHIFT))
+#define SCRIPT_TABLE_Z(imm)       ((imm) & 0xFFu)
+#define SCRIPT_TABLE_INDEX(imm)   (((imm) >> SCRIPT_TABLE_INDEX_SHIFT) & 0xFFFFu)
+
+static inline uint32_t script_link_pool_bytes(const ScriptLink *l)
+{
+    const uint32_t bytes = ((uint32_t)l->bytes + 3u) & ~3u;
+    return (l->kind == SCRIPT_LINK_RX)
+               ? SCRIPT_LINK_HEADER_BYTES + (uint32_t)l->depth * (SCRIPT_SLOT_HEADER_BYTES + bytes)
+               : bytes;
+}
 
 enum {
     SCRIPT_OK               = 0,
@@ -112,6 +195,10 @@ enum {
     SCRIPT_ERR_VERSION_OLD  = 13,
     SCRIPT_ERR_NONFINITE    = 14,
     SCRIPT_ERR_RESERVED     = 15,
+
+    SCRIPT_ERR_LINK         = 16,
+    SCRIPT_ERR_FIELD        = 17,
+    SCRIPT_ERR_POOL         = 18,
 };
 
 enum {
@@ -146,6 +233,18 @@ static inline const ScriptInstr *script_code(const void *base)
 {
     return (const ScriptInstr *)((const uint8_t *)base + sizeof(ScriptHeader));
 }
+
+static inline const ScriptLink *script_links(const void *base)
+{
+    const ScriptHeader *h = (const ScriptHeader *)base;
+    return (const ScriptLink *)((const uint8_t *)base + sizeof(ScriptHeader) + h->code_bytes);
+}
+
+uint32_t script_frame_pool_bytes(const void *base, uint32_t avail);
+
+uint8_t script_frames_verify_links(const ScriptLink *links, uint32_t count);
+uint8_t script_frames_verify_instr(const ScriptInstr *in, const ScriptLink *links,
+                                   uint32_t count);
 
 #ifdef __cplusplus
 }

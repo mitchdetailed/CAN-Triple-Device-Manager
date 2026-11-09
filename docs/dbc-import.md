@@ -1,4 +1,6 @@
-# DBC Import
+# DBC Import and Export
+
+A .dbc file comes in through **Import DBC…**, below, and a bus goes out as one through **Export DBC…** — see [Exporting a DBC](#export).
 
 To import messages and signals from an industry-standard .dbc file, open **Connections &gt; Communications…**, pick the bus tab the traffic arrives on, and click **Import DBC…**. After choosing a file (the picker filters on "DBC files (\*.dbc)"), the **Import DBC — *filename*** dialog shows every message and signal the parser found. Files are decoded as UTF-8, falling back to Latin-1 when that produces replacement characters.
 
@@ -85,5 +87,23 @@ Multiplexed messages import as compound transmit sections the same way as for re
 ## After the import
 
 Communications Setup switches to the target bus tab with the new sections appended and selected. The "N of M device messages used" count spans all three buses, so a large import on one bus consumes budget visible on the others. Review the result in the section editor — the frame layout map makes overlaps obvious — and run [validation](validation-report.md) before sending.
+
+<a id="export"></a>
+
+## Exporting a DBC
+
+**Export DBC…**, under Import DBC… on each bus's tab, writes that bus's messages as a .dbc file, for a logger, an analyser or another tool to decode the unit's traffic with — what it receives and what it sends. It writes the bus as the window shows it, changes not yet OK'd included.
+
+The file is the import run backwards, so importing it gives back the same rows:
+- Each message becomes a `BO_`, named from its section (spaces become underscores), its identifier marked extended where it is. A transmit message is sent by the node `CAN_Triple`, and a receive message's signals are received by it.
+- Each channel becomes a `SG_` signal: its start bit (a Motorola field's written as its most significant bit, as a DBC does), length, byte order, sign, scaling, the channel's range and unit. A transmit row's offset is written as a receiver decodes it, with its sign changed — see [Scaling: the offset changes sign](#transmit).
+- A channel's value names become `VAL_`, a float signal is marked with `SIG_VALTYPE_`, and a cyclic transmit message's period is its `GenMsgCycleTime`.
+- A compound message's identifiers become a multiplexor signal and its `m`*n* signals, a channel every identifier carries alike written once for all of them. This needs every identifier to compare the same bytes under the same mask, one run of bits.
+- An alive counter and a checksum the unit stamps into a frame are written as signals too, so a receiver can find them.
+- A CAN FD message is marked as one (`VFrameFormat`), with its length in bytes.
+
+Some messages cannot be written, and the export says which and why when it finishes: a message marked **Hidden** or **Protected** (its layout is what the marking withholds — lower the marking to export it; a ReadOnly message is written), a UDS request and a diagnostic answer (their data travels in ISO 15765-2 frames, not one frame's layout), a compound message whose identifiers are not one field, and a second message with an identifier already written. A relay has no layout of its own, and an Off message sends nothing, so neither is written or mentioned.
+
+The file is written in Latin-1, as the tools a .dbc is for read one.
 
 See also: [Communications: Messages &amp; Sections](communications.md) · [Channels](channels.md) · [Online: Send, Get &amp; Flash](online.md)

@@ -118,6 +118,8 @@ bool DeviceHardware::publishesDeviceChannel(int id) const
         return hasFeature(HW_FEAT_SUPPLY_SENSE);
     if (id >= DEVCH_TX_DROPPED_BASE && id < DEVCH_TX_DROPPED_BASE + DEVCH_BUS_COUNT)
         return firmwareHas(firmware_since::kExtendedDeviceChannels);
+    if (id >= DEVCH_ASLEEP && id < DEVCH_EXT_END) // and Device Script Running
+        return firmwareHas(firmware_since::kBusSleep);
     return true;
 }
 

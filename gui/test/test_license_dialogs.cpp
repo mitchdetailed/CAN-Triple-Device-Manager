@@ -354,8 +354,8 @@ static void testTargetFirmwareDialog()
     DeviceLink link; // never opened
     {
         TargetFirmwareDialog dlg(&cfg, &link);
-        CHECK(labelStartingWith(&dlg, QStringLiteral("<b>Target:</b> this program's built-in "
-                                                     "numbers"))
+        CHECK(labelStartingWith(&dlg, QStringLiteral("<b>Target:</b> CAN Triple — this program's "
+                                                     "built-in numbers"))
               != nullptr);
         auto *table = dlg.findChild<QTableWidget *>();
         CHECK(table != nullptr);
@@ -396,7 +396,8 @@ static void testTargetFirmwareDialog()
     }
     {
         TargetFirmwareDialog dlg(&cfg, &link);
-        CHECK(labelStartingWith(&dlg, QStringLiteral("<b>Target:</b> can-triple-9.9.9.ctf"))
+        CHECK(labelStartingWith(&dlg,
+                                QStringLiteral("<b>Target:</b> CAN Triple — can-triple-9.9.9.ctf"))
               != nullptr);
         auto *table = dlg.findChild<QTableWidget *>();
         CHECK(table != nullptr);
@@ -433,8 +434,8 @@ static void testTargetFirmwareDialog()
         CHECK(!cfg.capacity().reported);
         CHECK(cfg.capacity().sameLayout(DeviceCapacity::builtIn()));
         CHECK(cfg.isDirty());
-        CHECK(labelStartingWith(&dlg, QStringLiteral("<b>Target:</b> this program's built-in "
-                                                     "numbers"))
+        CHECK(labelStartingWith(&dlg, QStringLiteral("<b>Target:</b> CAN Triple — this program's "
+                                                     "built-in numbers"))
               != nullptr);
         CHECK(table->item(integratorsRow, 1)->text() == QString::number(MAX_INTEGRATORS));
     }
@@ -489,6 +490,32 @@ static void testTargetFirmwareDialog()
         if (!table)
             return;
         CHECK(table->item(14, 2)->toolTip().contains(QStringLiteral("More than the target has")));
+    }
+    // One that keeps lookup tables of any shape (2.0.12): those and their
+    // chunks in the rows the 2x16 and 8x8 had, which it is never sent.
+    planned.plan.flashBytes = 229296;
+    planned.tables.resize(DEVICE_TABLE_COUNT);
+    planned.tables[int(DeviceTable::TableDefs)] = TableCapacity{16, int(sizeof(TableDef))};
+    planned.tables[int(DeviceTable::TableData)] = TableCapacity{256, int(sizeof(TableChunk))};
+    planned.plan.ceiling.resize(DEVICE_TABLE_COUNT);
+    planned.plan.ceiling[int(DeviceTable::TableDefs)] = 4095;
+    planned.plan.ceiling[int(DeviceTable::TableData)] = 65535;
+    cfg.setCapacity(planned);
+    {
+        TargetFirmwareDialog dlg(&cfg, &link);
+        auto *table = dlg.findChild<QTableWidget *>();
+        CHECK(table != nullptr && table->rowCount() == 17);
+        if (!table)
+            return;
+        QStringList names;
+        for (int r = 0; r < table->rowCount(); ++r)
+            names << table->item(r, 0)->text();
+        CHECK(names.contains(QStringLiteral("lookup tables"))
+              && names.contains(QStringLiteral("lookup table data chunks")));
+        CHECK(!names.contains(QStringLiteral("2x16 tables"))
+              && !names.contains(QStringLiteral("8x8 tables")));
+        const int at = int(names.indexOf(QStringLiteral("lookup tables")));
+        CHECK(at >= 0 && table->item(at, 1)->text() == QStringLiteral("up to 4095"));
     }
     // And back to a 1.x target: the rooms' rows go again.
     cfg.setCapacity(DeviceCapacity::builtIn());

@@ -382,7 +382,8 @@ void testChannelPaneSortsByStartBit()
 // MODAL editor, so the check runs from a timer inside that modal loop.
 // The Termination Resistor selector follows the connected unit: live with no
 // unit or one that can switch it, greyed with the reason on one that cannot
-// (the CAN Triple 2.0 rev 2.00), whose setting is kept for the units that can.
+// (a CAN Triple 2.0 on firmware before 2.1.0), whose setting is kept for the
+// units that can.
 QList<QComboBox *> terminationCombos(CommunicationsDialog &d)
 {
     QList<QComboBox *> out;

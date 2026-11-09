@@ -54,6 +54,10 @@ namespace firmware_since {
 // Tx Dropped counts on it: 1.0.15 on the 1.x line, and every 2.0 firmware (the
 // first, numbered 1.0.15 before the lines split, already had them).
 constexpr FirmwareSince kExtendedDeviceChannels{{1, 0, 15}, kFirmwareAlways};
+// Vehicle sleep and its device channels (Device Asleep, Device CANn Idle Time),
+// and Device Script Running: a CAN Triple 2.0 from firmware 2.1.0, and no CAN
+// Triple.
+constexpr FirmwareSince kBusSleep{kFirmwareNever, {2, 1, 0}};
 } // namespace firmware_since
 
 // The family a firmware image's product ID (FW_PRODUCT_*, fw_image.h) is built

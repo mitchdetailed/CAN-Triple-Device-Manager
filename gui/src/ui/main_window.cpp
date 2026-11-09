@@ -36,6 +36,7 @@
 #include <utility>
 
 #include "../model/access_keys.h"
+#include "../model/bundled_firmware.h"
 #include "../model/config_file.h"
 #include "../model/device_mapper.h"
 #include "../model/plan_budget.h"
@@ -43,6 +44,7 @@
 #include "../model/package_builder.h"
 #include "../model/sealed_stream.h"
 #include "../protocol/sealed_install.h"
+#include "../model/target_features.h"
 #include "../model/unit_target.h"
 #include "../model/user_paths.h"
 #include "../model/validation.h"
@@ -64,9 +66,11 @@
 #include "counters_dialog.h"
 #include "timers_dialog.h"
 #include "integrators_dialog.h"
+#include "pid_controllers_dialog.h"
 #include "connection_settings_dialog.h"
 #include "firmware_update_dialog.h"
 #include "firmware_license_dialog.h"
+#include "event_log_dialog.h"
 #include "led_brightness_dialog.h"
 #include "usb_mode_dialog.h"
 #include "theme.h"
@@ -86,6 +90,9 @@ constexpr int kMaxRecentFiles = 8;
 // The start page's column of command links and recent files (buildCentral).
 constexpr int kStartColumnWidth = 460;
 const char *kRecentFilesKey = "recentFiles";
+// The product the last New made a document for, which Ctrl+N makes again when
+// no unit is on the cable to say: "can-triple-2" or "can-triple".
+const char *kNewProductKey = "newConfigurationProduct";
 // Open and Save As offer both formats, because the magic decides which reader
 // runs and a user who typed ".ct3s" into Save As should still find their file
 // in the Open dialog afterwards.
@@ -205,6 +212,16 @@ MainWindow::MainWindow(QWidget *parent)
     statusBar();
     m_documentLabel = new QLabel;
     statusBar()->addWidget(m_documentLabel);
+    // Which product, and which firmware, the document is made for
+    // (updateTargetStatus): a CAN Triple 2.0 and the original take different
+    // configurations. A link drawn as text, like the memory figures beside it:
+    // a click opens File > Target Firmware.
+    m_targetLabel = new QLabel;
+    m_targetLabel->setTextFormat(Qt::RichText);
+    m_targetLabel->setTextInteractionFlags(Qt::LinksAccessibleByMouse);
+    m_targetLabel->setVisible(false);
+    connect(m_targetLabel, &QLabel::linkActivated, this, [this]() { onTargetFirmware(); });
+    statusBar()->addPermanentWidget(m_targetLabel);
     // What the document takes of its target's flash and RAM, and how much
     // there is (updateMemoryStatus): a CAN Triple 2.0 holds as many of each
     // item as those allow, so the room left is worth keeping in view. It is a
@@ -247,9 +264,11 @@ MainWindow::MainWindow(QWidget *parent)
         updateWindowTitle();
         updateProtectionState(); // New/Open/Get changes which document is protected
         updateCapacityGates();   // ...and which firmware it is sized against
+        updateTargetStatus();    // ...which the status bar names
         m_memoryTimer->start();  // ...and what it takes of that firmware's memory
     });
     connect(&m_config, &Configuration::capacityChanged, this, &MainWindow::updateCapacityGates);
+    connect(&m_config, &Configuration::capacityChanged, this, &MainWindow::updateTargetStatus);
     // The memory figures follow every edit and every change of target.
     connect(&m_config, &Configuration::edited, m_memoryTimer, qOverload<>(&QTimer::start));
     connect(&m_config, &Configuration::capacityChanged, m_memoryTimer,
@@ -274,7 +293,15 @@ void MainWindow::buildMenus()
     // where the grey is. Without this the capacity tooltips were set and never
     // shown.
     fileMenu->setToolTipsVisible(true);
-    fileMenu->addAction(tr("&New"), QKeySequence::New, this, &MainWindow::onNew);
+    // New, for one product or the other: the CAN Triple 2.0 runs features the
+    // original does not, and a document is made for one of them. Ctrl+N sits on
+    // the board on the cable, or the one made last (updateNewActions).
+    QMenu *newMenu = fileMenu->addMenu(tr("&New"));
+    newMenu->setToolTipsVisible(true);
+    m_newV2Action = newMenu->addAction(tr("CAN Triple &2.0 Configuration"), this,
+                                       [this]() { newDocument(BoardFamily::CanTriple2); });
+    m_newV1Action = newMenu->addAction(tr("&CAN Triple Configuration"), this,
+                                       [this]() { newDocument(BoardFamily::CanTriple); });
     fileMenu->addAction(tr("&Open…"), QKeySequence::Open, this, &MainWindow::onOpen);
     // From here on, every item that reads or edits the DOCUMENT goes on
     // m_documentActions, which updateDocumentState() keeps disabled until there
@@ -343,6 +370,8 @@ void MainWindow::buildMenus()
         calcMenu->addAction(tr("&Up / Down Counters…"), this, &MainWindow::onCounters);
     m_integratorsAction =
         calcMenu->addAction(tr("&Integrators…"), this, &MainWindow::onIntegrators);
+    // After the integrators: closed loops a CAN Triple 2.0 runs itself (2.1.0).
+    m_pidAction = calcMenu->addAction(tr("&PID Controllers…"), this, &MainWindow::onPidControllers);
     m_constantsAction = calcMenu->addAction(tr("Co&nstants…"), this, &MainWindow::onConstants);
     m_tablesAction = calcMenu->addAction(tr("Ta&bles…"), this, &MainWindow::onTables);
     calcMenu->addSeparator();
@@ -427,6 +456,9 @@ void MainWindow::buildMenus()
     // port or a SocketCAN adapter — and which it starts as. This is where a
     // unit set to start as the adapter is told to be the Manager's port again.
     onlineMenu->addAction(tr("USB M&ode…"), this, &MainWindow::onUsbMode);
+    // What happened to the UNIT, as it keeps it (a CAN Triple 2.0 from 2.1.0):
+    // read, saved for a support request, cleared.
+    onlineMenu->addAction(tr("&Event Log…"), this, &MainWindow::onEventLog);
     onlineMenu->addSeparator();
     // Set Access Passwords writes into the DEVICE, which is why it is here
     // rather than under File. The Firmware License Manager beside it is the
@@ -496,18 +528,31 @@ void MainWindow::updateCapacityGates()
     gate(m_countersAction, cap.limitOf(DeviceTable::Counters), tr("counters"));
     gate(m_integratorsAction, cap.limitOf(DeviceTable::Integrators), tr("integrators"));
     gate(m_constantsAction, cap.limitOf(DeviceTable::Constants), tr("constants"));
-    // Either kind of table keeps the dialog: it has a tab per kind, and each
-    // tab's Add already refuses at that kind's own capacity.
+    // Any table the target keeps opens the dialog: tables of any shape, or its
+    // 2x16 and 8x8, whose New buttons each refuse at their own capacity.
     gate(m_tablesAction,
-         cap.limitOf(DeviceTable::Tables2x16Def) + cap.limitOf(DeviceTable::Tables8x8Def),
+         cap.limitOf(DeviceTable::TableDefs) + cap.limitOf(DeviceTable::Tables2x16Def)
+             + cap.limitOf(DeviceTable::Tables8x8Def),
          tr("lookup tables"));
     gate(m_scriptAction, cap.limitOf(DeviceTable::Script), tr("device script"));
+    // The PID controllers say what their target lacks in the target's words
+    // (a CAN Triple 2.0 on 2.1.0), and open while a document still holds some
+    // for a target without them, so they can be seen and removed.
+    if (m_pidAction) {
+        const bool runs = targetHas(cap, TargetFeature::PidControllers);
+        m_pidAction->setEnabled(m_hasDocument && (runs || !m_config.pidRows.isEmpty()));
+        m_pidAction->setToolTip(!m_hasDocument ? tr("Open, create or read a configuration first.")
+                                               : targetLacksText(cap, TargetFeature::PidControllers));
+    }
 }
 
 void MainWindow::onTargetFirmware()
 {
     const DeviceCapacity before = m_config.capacity();
     TargetFirmwareDialog dialog(&m_config, &m_link, this);
+    // A change of target is judged as a Send to such a unit would be: with the
+    // script.
+    dialog.setMapping(mapWithScript);
     dialog.exec();
     // A target chosen here is the document's own: no unit resizes it later.
     const DeviceCapacity &after = m_config.capacity();
@@ -585,6 +630,26 @@ void MainWindow::adoptUnitTarget(bool asked)
         tr("Sized for the CAN Triple 2.0 on %1: as many of each item as its memory allows.")
             .arg(m_link.portName()),
         8000);
+}
+
+void MainWindow::updateTargetStatus()
+{
+    if (!m_targetLabel)
+        return;
+    if (!m_hasDocument) {
+        m_targetLabel->setVisible(false);
+        return;
+    }
+    const DeviceCapacity &target = m_config.capacity();
+    m_targetLabel->setText(
+        QStringLiteral("<a href=\"target\" style=\"color:%1; text-decoration:none\">%2</a>")
+            .arg(palette().color(QPalette::WindowText).name(),
+                 targetSummary(target).toHtmlEscaped()));
+    m_targetLabel->setToolTip(
+        tr("This configuration is made for a %1 (its target firmware: %2), and the editors "
+           "offer what that firmware runs.\n\nClick to change it (File > Target Firmware…).")
+            .arg(targetProductName(target), targetName(target)));
+    m_targetLabel->setVisible(true);
 }
 
 void MainWindow::updateMemoryStatus()
@@ -820,22 +885,24 @@ void MainWindow::buildCentral()
         layout->addWidget(banner());
 
         // A column of command links, centred and no wider than reads well. Each
-        // drives the same slot as its menu item, so New, Open, Connect and Get
+        // drives the same code as its menu item, so New, Open, Connect and Get
         // each have exactly one implementation.
         auto *column = new QWidget;
         column->setFixedWidth(kStartColumnWidth);
         auto *links = new QVBoxLayout(column);
         links->setContentsMargins(0, 12, 0, 0);
-        const auto add = [this, links](const QString &text, const QString &detail,
-                                       void (MainWindow::*slot)()) {
+        const auto add = [this, links](const QString &text, const QString &detail, auto slot) {
             auto *button = new QCommandLinkButton(text, detail);
             connect(button, &QCommandLinkButton::clicked, this, slot);
             links->addWidget(button);
             return button;
         };
-        add(tr("New Configuration"),
-            tr("Start an empty document and define its messages, channels and calculations."),
-            &MainWindow::onNew);
+        // One New for each product; updateNewActions fills in each one's
+        // firmware.
+        m_newV2Link = add(tr("New CAN Triple 2.0 Configuration"), QString(),
+                          [this]() { newDocument(BoardFamily::CanTriple2); });
+        m_newV1Link = add(tr("New CAN Triple Configuration"), QString(),
+                          [this]() { newDocument(BoardFamily::CanTriple); });
         add(tr("Open Configuration…"), tr("Open a .ct3, .ct3s or .json file from disk."),
             &MainWindow::onOpen);
         // Follows Online > Connect's enabled state, so a link that is already
@@ -904,6 +971,7 @@ void MainWindow::updateDocumentState()
                                          : tr("Open, create or read a configuration first."));
     }
     updateCapacityGates(); // the Calculations items answer to this too
+    updateTargetStatus();  // ...and the status bar's product, there only with a document
     if (m_central)
         m_central->setCurrentWidget(m_hasDocument ? m_documentPage : m_startPage);
     updateWindowTitle();
@@ -1002,6 +1070,8 @@ void MainWindow::updateConnectionStatus()
     // CAN Triple 2.0, so it follows the connection.
     if (m_memoryTimer && m_hasDocument)
         m_memoryTimer->start();
+    // Ctrl+N makes a document for the board on the cable, so it follows too.
+    updateNewActions();
 }
 
 bool MainWindow::unitIsUsbDevice() const
@@ -1150,6 +1220,7 @@ void MainWindow::identifyConnectedUnit()
         }
         if (read && capacity.reported) {
             capacity.label = tr("device on %1").arg(m_link.portName()); // as a Get names it
+            capacity.firmware = hardware.firmwareVersionText();
             m_unitCapacity = capacity;
         }
     }
@@ -1220,14 +1291,81 @@ bool MainWindow::maybeSave()
     return answer == QMessageBox::Discard;
 }
 
-void MainWindow::onNew()
+void MainWindow::newDocument(BoardFamily family)
 {
+    const QString product = boardFamilyName(family);
+    QString why;
+    std::optional<DeviceCapacity> target = productTarget(family, &why);
+    // A CAN Triple 2.0 whose firmware is not beside the program (a build no
+    // installer ran) can still be the one on the cable.
+    if (!target && m_unitCapacity && m_unitCapacity->isCanTriple2())
+        target = *m_unitCapacity;
+    if (!target) {
+        QMessageBox::information(this, tr("New %1 Configuration").arg(product),
+                                 why + QLatin1Char(' ')
+                                     + tr("Connect one, or make a configuration of either kind and "
+                                          "choose its firmware image in File > Target Firmware."));
+        return;
+    }
     if (!maybeSave())
         return;
     m_config.clear();
+    m_config.setCapacity(*target);
+    // Made for this product on purpose: no unit resizes it on its own, and a
+    // new document nobody has touched still closes without asking to be saved.
+    m_targetPicked = true;
+    m_config.setDirty(false);
     m_hasDocument = true;
     updateDocumentState();
-    adoptUnitTarget(false); // sized for a connected CAN Triple 2.0 from the start
+    QSettings().setValue(QLatin1String(kNewProductKey), family == BoardFamily::CanTriple2
+                                                            ? QStringLiteral("can-triple-2")
+                                                            : QStringLiteral("can-triple"));
+    updateNewActions();
+}
+
+BoardFamily MainWindow::defaultNewFamily() const
+{
+    if (m_link.isOpen() && m_deviceHardware && m_deviceHardware->family != BoardFamily::Unknown)
+        return m_deviceHardware->family;
+    return QSettings().value(QLatin1String(kNewProductKey)).toString() == QLatin1String("can-triple-2")
+               ? BoardFamily::CanTriple2
+               : BoardFamily::CanTriple;
+}
+
+void MainWindow::updateNewActions()
+{
+    if (!m_newV2Action || !m_newV1Action)
+        return;
+    const BoardFamily byDefault = defaultNewFamily();
+    m_newV2Action->setShortcut(byDefault == BoardFamily::CanTriple2 ? QKeySequence(QKeySequence::New)
+                                                                    : QKeySequence());
+    m_newV1Action->setShortcut(byDefault == BoardFamily::CanTriple ? QKeySequence(QKeySequence::New)
+                                                                   : QKeySequence());
+    // Each product's firmware, from the image installed with this program; the
+    // CAN Triple 2.0's numbers come from the unit on the cable when there is no
+    // such image, and from nowhere when there is neither, which its item says.
+    QString whyV2;
+    const std::optional<BundledTarget> v2 = bundledTarget(BoardFamily::CanTriple2, &whyV2);
+    const std::optional<BundledTarget> v1 = bundledTarget(BoardFamily::CanTriple);
+    const bool unitV2 = m_unitCapacity && m_unitCapacity->isCanTriple2();
+    const QString v2Firmware =
+        v2 ? tr("firmware %1").arg(v2->version)
+           : unitV2 ? tr("the one on %1").arg(m_link.portName()) : QString();
+    const QString v1Firmware = v1 ? tr("firmware %1").arg(v1->version) : tr("built-in numbers");
+    const QString v2Detail =
+        v2Firmware.isEmpty()
+            ? whyV2
+            : tr("An empty document for a CAN Triple 2.0 (%1): sized by its memory, with its "
+                 "CAN FD, CRC8 and UDS features.")
+                  .arg(v2Firmware);
+    const QString v1Detail =
+        tr("An empty document for the original CAN Triple (%1).").arg(v1Firmware);
+    m_newV2Action->setToolTip(v2Detail);
+    m_newV1Action->setToolTip(v1Detail);
+    if (m_newV2Link)
+        m_newV2Link->setDescription(v2Detail);
+    if (m_newV1Link)
+        m_newV1Link->setDescription(v1Detail);
 }
 
 void MainWindow::onOpen()
@@ -1669,6 +1807,15 @@ void MainWindow::onIntegrators()
         m_monitorDialog->rebuild();
 }
 
+void MainWindow::onPidControllers()
+{
+    PidControllersDialog dialog(&m_config, this);
+    dialog.exec();
+    if (m_monitorDialog)
+        m_monitorDialog->rebuild();
+    updateCapacityGates(); // the last row removed from a target without them
+}
+
 void MainWindow::onConstants()
 {
     ConstantsDialog dialog(&m_config, this);
@@ -1957,16 +2104,7 @@ void MainWindow::onSendSecureConfiguration()
     if (!ensureDeviceAccess(AccessFunction::SendConfiguration))
         return;
 
-    QVector<ControlCanPayload> busSetups;
-    for (int i = 0; i < 3; ++i) {
-        ControlCanPayload setup{};
-        setup.bus_idx = quint8(i + 1);
-        setup.mode = package.bus[i].enabled ? 1 : 0;
-        setup.baud_rate = busRateHz(package.bus[i].rateKbps);
-        setup.data_baud_rate = busRateHz(package.bus[i].dataRateKbps);
-        setup.termination = package.bus[i].termination ? 1 : 0;
-        busSetups.append(setup);
-    }
+    const QVector<ControlCanPayload> busSetups = busSetupsOf(package.bus);
 
     auto *progress = new QProgressDialog(tr("Installing…"), tr("Cancel"), 0, 100, this);
     progress->setWindowTitle(title);
@@ -2575,16 +2713,9 @@ void MainWindow::onSendConfiguration()
 
     // Per-bus CONTROL_CAN setups from the Communications rate/mode settings
     // (v2 firmware applies them; v1 NACKs and the step is skipped).
-    QVector<ControlCanPayload> busSetups;
+    const QVector<ControlCanPayload> busSetups = busSetupsOf(m_config.bus);
     QStringList busSummary;
     for (int i = 0; i < 3; ++i) {
-        ControlCanPayload setup{};
-        setup.bus_idx = quint8(i + 1);
-        setup.mode = m_config.bus[i].enabled ? 1 : 0;
-        setup.baud_rate = busRateHz(m_config.bus[i].rateKbps);
-        setup.data_baud_rate = busRateHz(m_config.bus[i].dataRateKbps);
-        setup.termination = m_config.bus[i].termination ? 1 : 0;
-        busSetups.append(setup);
         if (!m_config.bus[i].enabled)
             busSummary.append(tr("  CAN %1: off").arg(i + 1));
         else if (m_config.bus[i].isFd())
@@ -2622,7 +2753,7 @@ void MainWindow::onSendConfiguration()
                                locale.toString(unitCapacity.plan.flashBytes),
                                locale.toString(unitCapacity.arenaWithReferences(
                                    cost.arenaBytes, planReferences(mapped.tables),
-                                   planUdsBytes(mapped.tables))),
+                                   planBufferBytes(mapped.tables))),
                                locale.toString(unitCapacity.plan.arenaBytes));
         }
     }
@@ -3126,6 +3257,7 @@ void MainWindow::runGetTransfer(bool allowUnlockRetry)
             && tables.constants.isEmpty() && tables.relays.isEmpty()
             && tables.tables2x16Def.isEmpty() && tables.tables2x16Out.isEmpty()
             && tables.tables8x8Def.isEmpty() && tables.tables8x8Row.isEmpty()
+            && tables.tableDefs.isEmpty() && tables.tableData.isEmpty()
             && tables.integrators.isEmpty() && tables.scriptChunks.isEmpty();
         if (deviceEmpty) {
             QMessageBox::information(
@@ -3727,6 +3859,36 @@ void MainWindow::onLedBrightness()
     if (!ensureDeviceAccess(AccessFunction::SendConfiguration))
         return;
     LedBrightnessDialog dialog(&m_link, state.settings, this);
+    dialog.exec();
+}
+
+void MainWindow::onEventLog()
+{
+    if (!ensureConnected())
+        return;
+    const QString title = tr("Event Log");
+    device_session::EventLogState state;
+    QString error;
+    bool ok = false;
+    {
+        BusyScope busy(this); // sync round trips on the main thread; block re-entry
+        ok = device_session::readEventLog(&m_link, &state, &error);
+    }
+    if (!ok) {
+        QMessageBox::warning(this, title, error.isEmpty() ? tr("Unexpected response") : error);
+        return;
+    }
+    if (!state.supported) {
+        QMessageBox::information(
+            this, title,
+            tr("This unit keeps no event log. A CAN Triple 2.0 with firmware 2.1.0 or later "
+               "keeps one: its starts, new firmware, bus-offs, supply dips, script faults and "
+               "vehicle sleep."));
+        return;
+    }
+    EventLogDialog dialog(&m_link, state, this, [this]() {
+        return ensureDeviceAccess(AccessFunction::SendConfiguration);
+    });
     dialog.exec();
 }
 

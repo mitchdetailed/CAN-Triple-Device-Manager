@@ -502,9 +502,12 @@ public:
     QList<CounterRow> counterRows;
     QList<TimerRow> timerRows;
     QList<IntegratorRow> integratorRows; // v16: Calculations > Integrators
+    QList<PidRow> pidRows; // schema 28: Calculations > PID Controllers (2.0, firmware 2.1.0)
     QList<ConstantRow> constantRows;
-    QList<Table2x16Row> table2x16Rows;   // v12: Calculations > Tables
-    QList<Table8x8Row> table8x8Rows;     // the 4x4's replacement (schema 12)
+    // Calculations > Tables, schema 26: 2-axis and 3-axis tables of any size,
+    // in the order they run (an older document's 2x16 and 8x8 rows load into
+    // it, the 2x16 first).
+    QList<LookupTable> tables;
     QString comments;
     // The channels whose value the unit keeps across power cycles, by name, as
     // typed (matched trimmed and case-insensitively, as the mapper matches

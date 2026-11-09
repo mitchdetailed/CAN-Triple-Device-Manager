@@ -13,6 +13,7 @@
 #include "../protocol/device_session.h"
 #include "../protocol/hardware.h"
 
+class QCommandLinkButton;
 class QLabel;
 class QStackedWidget;
 class QTimer;
@@ -36,7 +37,19 @@ protected:
 
 private:
     // File
-    void onNew();
+    // A new, empty document for one product (File > New, the start page): the
+    // CAN Triple 2.0 runs features the original does not, so a document is made
+    // for one of them. Its target is the firmware installed with this Manager
+    // for that board (productTarget, bundled_firmware.h); a CAN Triple 2.0
+    // without that takes the connected one's numbers, or is refused with why.
+    void newDocument(BoardFamily family);
+    // Which product Ctrl+N makes: the board on the cable when there is one,
+    // else the one made last.
+    BoardFamily defaultNewFamily() const;
+    // File > New's two items and the start page's two links: Ctrl+N on the
+    // default product, each product's firmware in its description. Runs at
+    // start, on every change of connection and after each New.
+    void updateNewActions();
     void onOpen();
     bool onSave();
     bool onSaveAs();
@@ -68,6 +81,7 @@ private:
     void onCounters();
     void onTimers();
     void onIntegrators();
+    void onPidControllers();
     void onConstants();
     void onTables();
     void onDeviceScript();
@@ -112,6 +126,7 @@ private:
     void onUpdateFirmware();
     void onLedBrightness();
     void onUsbMode();
+    void onEventLog(); // a CAN Triple 2.0's event log (firmware 2.1.0)
     // Open the manual at one page — context help for dialogs that emit
     // helpRequested(). See HelpWindow::showPage.
     void showHelpPage(const QString &pageFileName);
@@ -159,6 +174,9 @@ private:
     // fixed tables, a note that says so. Worked out from the whole document,
     // so changes reach it through m_memoryTimer, a moment after the last one.
     void updateMemoryStatus();
+    // The status bar's word on which product and firmware the document is made
+    // for (targetSummary, target_features.h): a link to File > Target Firmware.
+    void updateTargetStatus();
     // Sizes the open document for the connected CAN Triple 2.0 when that unit
     // sizes a configuration by its memory: on its own for a document nobody
     // has chosen a target for (adoptsUnitTarget, unit_target.h), at a New and
@@ -219,6 +237,12 @@ private:
     QWidget *m_documentPage = nullptr;
     QLabel *m_recentHeading = nullptr; // the start page's recent-files block
     QLabel *m_recentLinks = nullptr;
+    // New, per product: File > New's items and the start page's links
+    // (updateNewActions).
+    QAction *m_newV2Action = nullptr;
+    QAction *m_newV1Action = nullptr;
+    QCommandLinkButton *m_newV2Link = nullptr;
+    QCommandLinkButton *m_newV1Link = nullptr;
     // Every menu item that reads or edits the document; updateDocumentState()
     // switches the lot. The Calculations items are not on it — they answer to
     // the target firmware as well, so updateCapacityGates() gates them.
@@ -226,6 +250,7 @@ private:
     QLabel *m_connectionLabel = nullptr;
     QLabel *m_documentLabel = nullptr;
     QLabel *m_lockLabel = nullptr;
+    QLabel *m_targetLabel = nullptr; // updateTargetStatus()
     QLabel *m_memoryLabel = nullptr; // updateMemoryStatus()
     QTimer *m_memoryTimer = nullptr;
     // The connected unit's capacity report when it is a CAN Triple 2.0
@@ -245,6 +270,7 @@ private:
     QAction *m_timersAction = nullptr;
     QAction *m_countersAction = nullptr;
     QAction *m_integratorsAction = nullptr;
+    QAction *m_pidAction = nullptr;
     QAction *m_constantsAction = nullptr;
     QAction *m_tablesAction = nullptr;
     QAction *m_scriptAction = nullptr;

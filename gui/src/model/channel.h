@@ -27,6 +27,12 @@ struct Channel {
     // named field and a new special case. Never serialised — device channels do
     // not live in the .ct3, and a document only ever stores the NAME.
     int deviceChannelId = -1;
+    // A device channel only the CAN Triple 2.0 publishes: the supply readings,
+    // vehicle sleep and Device Script Running. The original CAN Triple never
+    // will (its firmware line is frozen at 1.0.16), so a configuration made
+    // for it neither lists nor maps one (ChannelCatalog::setForCanTriple2,
+    // mapToDevice). False for every user channel.
+    bool canTriple2Only = false;
     // VALUE NAMES: display labels for an enumerated channel's values — "Power
     // On" for 1 on Device Last Reset Reason, "Park" for 0 on a gear selector.
     // The places that show a live value render "label (value)" when the value

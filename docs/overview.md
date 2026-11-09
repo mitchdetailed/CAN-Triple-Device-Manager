@@ -87,6 +87,7 @@ If this is your first session, read [Getting Started](getting-started.md): it wa
 <a href="counters.md">Up/Down Counters</a> ·
 <a href="timers.md">Timers</a> ·
 <a href="integrators.md">Integrators</a> ·
+<a href="pid.md">PID Controllers</a> ·
 <a href="device-scripts.md">Device Scripts</a></td></tr>
 <tr><td>Timing</td><td>
 <a href="engine.md">Order &amp; Timing of Operations</a> — what runs when,

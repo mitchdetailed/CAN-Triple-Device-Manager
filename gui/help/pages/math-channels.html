@@ -50,9 +50,14 @@ evaluated.</li>
 </ul>
 
 <p>OK refuses an input set to Channel with no channel chosen ("Please select a
-channel for Input A.") and an empty output ("Please select an output channel.").
-Operands the operation does not read are stored as defaults, so the row reads
-back from the device exactly as it was sent.</p>
+channel for Input A.") and an empty output ("Please select an output channel."),
+and an exponential moving average whose time constant is a constant of 0 or
+less. Operands the operation does not read are stored as defaults, so the row
+reads back from the device exactly as it was sent.</p>
+
+<p>An operation the configuration's target does not run — the exponential moving
+average, before CAN Triple 2.0 firmware 2.0.12 — is greyed in the list, with the
+reason as its tooltip.</p>
 
 <h2>Operations</h2>
 
@@ -107,7 +112,86 @@ else C.</td></tr>
 <tr><td>30</td><td>Wrap (A into B..C)</td><td>3</td><td>A wrapped into the range
 [B, C) — the result is always ≥ B and &lt; C (an angle wrapped into 0..360, for
 example). If C ≤ B, wrapping is disabled.</td></tr>
+<tr><td>31</td><td>Exponential moving average (A over B s)</td><td>2</td><td>A
+smoothed, B the time constant in seconds: see
+<a href="#ema">Exponential moving averages</a> below. A CAN Triple 2.0 from
+firmware 2.0.12.</td></tr>
+<tr><td>32</td><td>Rate of change (A per second, smoothed over B s)</td><td>2</td>
+<td>How fast A is changing, in A's units per second, smoothed with a time
+constant of B seconds (0: not smoothed). See <a href="#memory">Operations with
+a memory</a>; this and the four below are a CAN Triple 2.0's from firmware
+2.1.0.</td></tr>
+<tr><td>33</td><td>Slew limit (A at B per second)</td><td>2</td><td>Follows A,
+moving no faster than B units per second.</td></tr>
+<tr><td>34</td><td>Hold (A while B &gt; 0)</td><td>2</td><td>A while B &gt; 0;
+otherwise the last value it had.</td></tr>
+<tr><td>35</td><td>Peak hold (highest A since B &gt; 0)</td><td>2</td><td>A while
+B &gt; 0; otherwise the highest A since B was last &gt; 0.</td></tr>
+<tr><td>36</td><td>Trough hold (lowest A since B &gt; 0)</td><td>2</td><td>A while
+B &gt; 0; otherwise the lowest A since B was last &gt; 0.</td></tr>
 </table>
+
+<h2 id="ema">Exponential moving averages</h2>
+
+<p>An exponential moving average smooths a channel: a noisy pressure, a fuel
+level that slops about, a wheel speed that steps. Its output follows Input A,
+but slowly: 100 times a second it moves toward A by a share of the gap between
+them, so a step in A is <b>63 %</b> of the way through B seconds later, 86 %
+after 2 × B and <b>95 %</b> after 3 × B. Input B, the <b>time constant</b>, is
+how slow: 0.1 s takes the edge off a jittery reading, 5 s or more steadies a
+fuel level. It can be a channel too, read on every pass.</p>
+
+<ul>
+<li><b>Time, not frames.</b> The average moves on the calculation pass, by the
+time the pass covers, and not when a received frame changes A. However fast or
+irregularly A's message arrives, the same time constant smooths it the same.
+(An average over the last N samples taken at the 100 Hz pass is close to a time
+constant of N × 5 ms.)</li>
+<li><b>Where it starts.</b> The average starts at A's first value of its own,
+so it does not climb from 0 at every power-up. For a received channel that is
+the value its message brings when it first arrives; until then the output is A
+itself (the channel's default). For anything else — a calculation, a device
+channel, a constant — it starts at once. Sending a configuration starts every
+average again from its input.</li>
+<li><b>Kept across power cycles.</b> If the output channel is kept across power
+cycles (its <b>Kept</b> box in the <a href="channels.html">Channel Editor</a>),
+the average holds the value it came back with until A has a value of its own,
+and averages on from it.</li>
+<li><b>No time constant.</b> A time constant of 0 or less averages nothing: the
+output is A. The editor refuses a constant of 0, and
+<a href="validation-report.html">Check Channels</a> warns of one.</li>
+<li><b>No number.</b> While A is not a number (NaN) the average holds where it
+was.</li>
+</ul>
+
+<p class="note">The average is the output channel's own value, so nothing else
+should write that channel: another row writing it moves the average too.</p>
+
+<h2 id="memory">Operations with a memory</h2>
+
+<p>A CAN Triple 2.0 with firmware 2.1.0 or later has five more operations that
+remember, beside the average. Like it, they run on the calculation pass and by
+the time the pass covers, not by the frames that bring A.</p>
+
+<ul>
+<li><b>Rate of change</b> — how fast A changes, in A's units per second: a
+speed from a distance, a pressure's rise. The first pass gives 0, since a rate
+needs two readings. B smooths it as the average does, B seconds the time
+constant; a rate taken over 10 ms is jumpy, so 0.2 s or so usually helps. B of
+0 is the rate itself.</li>
+<li><b>Slew limit</b> — follows A, but moves at most B units a second: a
+commanded output that must not jump. It starts at A, and B of 0 or less is A at
+once.</li>
+<li><b>Hold</b> — A while B &gt; 0, and otherwise the last value it had: a
+reading frozen while a condition says it is unreliable.</li>
+<li><b>Peak hold</b> and <b>Trough hold</b> — A while B &gt; 0; once B is not,
+the highest (or lowest) A since. B is the reset: a condition that is true for a
+moment starts a new peak from the reading then.</li>
+</ul>
+
+<p>Sending a configuration starts each of them again from its input. Their
+memory is the output channel's own value, as the average's is, so nothing else
+should write that channel.</p>
 
 <h2>Conventions and guards</h2>
 

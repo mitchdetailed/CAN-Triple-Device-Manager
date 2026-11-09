@@ -12,6 +12,7 @@
 
 #include <QApplication>
 #include <QLabel>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -215,6 +216,121 @@ void testStateTableTracksDeclaredRegisters()
     button(d, QStringLiteral("Reset"))->click();
     button(d, QStringLiteral("Step"))->click();
     CHECK(st->item(0, 1)->text() == QLatin1String("1"));
+}
+
+// FRAMES: a script that links messages gets the Frames panel — a row per
+// buffer, a frame fed in by Add Frame or before every tick, and the frames its
+// sends queued listed. A CAN Triple 2.0 on 2.0.12 is the target, with a keypad
+// message on CAN 2 to read and a reply to send.
+void testTheFramesPanel()
+{
+    Configuration config;
+    buildConfig(config);
+    DeviceCapacity cap = DeviceCapacity::builtIn();
+    cap.labelBytes = 32; // a CAN Triple 2.0's names
+    cap.scriptVersion = 2;
+    cap.scriptMaxLinks = 16;
+    cap.scriptMaxDepth = 32;
+    cap.scriptMaxSends = 8;
+    cap.scriptFramePool = 8192;
+    cap.reported = true;
+    config.setCapacity(cap);
+    config.bus[1].enabled = true;
+    config.bus[1].rateKbps = 500;
+    CommsSection rx;
+    rx.name = QStringLiteral("Keypad Status");
+    rx.device = SectionDevice::ReceiveMessage;
+    rx.baseAddress = 0x123;
+    rx.messageLengthBytes = 8;
+    config.bus[1].sections.append(rx);
+    // The reply carries a channel of its own, which the unit packs over the
+    // script's bytes: the log shows its value as it was at the send.
+    Channel node;
+    node.name = QStringLiteral("Reply Node");
+    node.dataType = QStringLiteral("u8");
+    node.baseResolution = 1.0;
+    node.decimalPlaces = 0;
+    config.catalog().addOrUpdateUserChannel(node);
+    CommsSection tx;
+    tx.name = QStringLiteral("Keypad Reply");
+    tx.device = SectionDevice::TransmitMessage;
+    tx.baseAddress = 0x456;
+    tx.messageLengthBytes = 8;
+    tx.scriptSent = true;
+    CommsChannelRow nodeRow;
+    nodeRow.channelName = node.name;
+    nodeRow.startBit = 16;
+    nodeRow.bitLength = 8;
+    tx.rows.append(nodeRow);
+    config.bus[1].sections.append(tx);
+
+    ScriptEditorDialog d(config);
+    auto *frames = d.findChild<QTableWidget *>(QStringLiteral("framesTable"));
+    auto *sent = d.findChild<QListWidget *>(QStringLiteral("sentLog"));
+    CHECK(frames && sent);
+    if (!frames || !sent)
+        return;
+    // Hidden until a compile finds links.
+    CHECK(!frames->isVisibleTo(&d));
+    d.findChild<QPlainTextEdit *>()->setPlainText(QStringLiteral(
+        "local keypad = buffer(\"Keypad Status\", 4)\n"
+        "local reply = message(\"Keypad Reply\")\n"
+        "function on_tick()\n"
+        "    while count(keypad) > 0 do\n"
+        "        setByte(reply, 0, 0x43)\n"
+        "        setByte(reply, 1, byte(keypad, 1))\n"
+        "        setSig(\"Reply Node\", byte(keypad, 1))\n"
+        "        send(reply)\n"
+        "        setSig(\"Reply Node\", 99)\n"
+        "        pop(keypad)\n"
+        "    end\n"
+        "end\n"));
+    button(d, QStringLiteral("Compile"))->click();
+    CHECK(button(d, QStringLiteral("Step"))->isEnabled());
+    CHECK(frames->isVisibleTo(&d));
+    CHECK(frames->rowCount() == 1); // the buffer; the message to send is not a row
+    if (frames->rowCount() != 1)
+        return;
+    CHECK(frames->item(0, 0)->text().contains(QLatin1String("Keypad Status")));
+    CHECK(frames->item(0, 1)->text() == QLatin1String("00 00 00 00 00 00 00 00"));
+
+    // Add Frame puts the row's frame in once.
+    frames->item(0, 1)->setText(QStringLiteral("40 05 00"));
+    frames->selectRow(0);
+    button(d, QStringLiteral("Add Frame"))->click();
+    CHECK(frames->item(0, 3)->text() == QLatin1String("1"));
+    button(d, QStringLiteral("Step"))->click();
+    CHECK(frames->item(0, 3)->text() == QLatin1String("0"));
+    CHECK(sent->count() == 1);
+    if (sent->count() == 1) {
+        CHECK(sent->item(0)->text().contains(QLatin1String("Keypad Reply"))
+              && sent->item(0)->text().contains(QLatin1String("43 05 00 00 00 00 00 00")));
+        // Its channel as the unit packs it: the value at the send, not the 99
+        // set after it.
+        CHECK(sent->item(0)->text().endsWith(QLatin1String("+ Reply Node = 5")));
+    }
+
+    // Each tick: a frame before every tick, and a reply for each.
+    frames->item(0, 2)->setCheckState(Qt::Checked);
+    d.findChild<QSpinBox *>()->setValue(10);
+    button(d, QStringLiteral("Run"))->click();
+    CHECK(sent->count() == 11);
+
+    // Bytes that are not hex are refused by name, and nothing runs.
+    frames->item(0, 1)->setText(QStringLiteral("40 zz"));
+    button(d, QStringLiteral("Step"))->click();
+    CHECK(sent->count() == 11);
+    bool said = false;
+    for (QLabel *l : d.findChildren<QLabel *>())
+        said = said || l->text().contains(QLatin1String("zz"));
+    CHECK(said);
+
+    // Reset empties the buffer and the list.
+    frames->item(0, 1)->setText(QStringLiteral("40 05"));
+    frames->item(0, 2)->setCheckState(Qt::Unchecked);
+    button(d, QStringLiteral("Add Frame"))->click();
+    button(d, QStringLiteral("Reset"))->click();
+    CHECK(sent->count() == 0 && frames->item(0, 3)->text() == QLatin1String("0"));
 }
 
 void testCompileErrorIsReported()
@@ -651,12 +767,14 @@ void testLoadAndSaveButtonsExist()
 
 int main(int argc, char **argv)
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // a crash still shows the checks before it
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
 
     testOpensAndListsChannels();
     testCompileAndStep();
     testStateTableTracksDeclaredRegisters();
+    testTheFramesPanel();
     testCompileErrorIsReported();
     testOkStoresAndCancelDoesNot();
     testOkRefusesAScriptThatWillNotCompile();

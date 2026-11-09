@@ -456,6 +456,34 @@ void testRollbackOnError()
     CHECK(!config.catalog().findByName(QStringLiteral("Doomed 3")).isValid());
 }
 
+// ct.tables() says the type a table's values are kept in: its output
+// channel's own, as Edit Custom Channel sets it, and the table's own only for
+// an output the catalogue does not hold.
+void testTablesBinding()
+{
+    ct::Configuration config;
+    ct::LookupTable boost;
+    boost.outputChannel = QStringLiteral("Boost Target");
+    boost.dataType = QStringLiteral("float");
+    boost.decimalPlaces = 3;
+    boost.x.channel = QStringLiteral("Engine RPM");
+    boost.x.sites = {1000, 3000};
+    boost.values = {100, 150};
+    ct::LookupTable fan = boost;
+    fan.outputChannel = QStringLiteral("Fan Duty");
+    config.tables << boost << fan;
+    ct::Channel out;
+    out.name = boost.outputChannel;
+    out.dataType = QStringLiteral("u16");
+    out.decimalPlaces = 1;
+    out.userDefined = true;
+    config.catalog().addOrUpdateUserChannel(out);
+    CHECK(runScript(config, R"lua(
+        for _, t in ipairs(ct.tables()) do print(t.output, t.dataType, t.decimals, t.axes) end
+    )lua").ok);
+    CHECK(g_output == QLatin1String("Boost Target\tu16\t1\t1\nFan Duty\tfloat\t3\t1\n"));
+}
+
 // Fresh state per run: globals must not leak between runs.
 void testStateIsolation()
 {
@@ -477,6 +505,7 @@ int main(int argc, char *argv[])
     testProtectedComms();
     testMathConstantsValidate();
     testRollbackOnError();
+    testTablesBinding();
     testStateIsolation();
 
     if (failures == 0) {

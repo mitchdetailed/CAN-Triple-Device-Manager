@@ -114,6 +114,33 @@ window unticks everything and says so.</li>
 says what is needed.</li>
 </ul>
 
+<h3 id="plot">Plotting channels against time</h3>
+
+<p><b>Plot…</b>, beside Show All, opens the <b>Live Plot</b>: up to eight
+channels drawn against time as the device sends them, each in a lane of its own
+scaled to what it read in the window — so an engine speed in thousands and a
+flag of 0 or 1 can be watched together without one flattening the other. Each
+lane shows the channel's name, its latest value with its unit, and the highest
+and lowest it read in the window. It works with any unit and firmware that
+sends live values.</p>
+
+<ul>
+<li><b>Channels…</b> chooses what is plotted, top to bottom, with the same
+picker as Select Channels…. The first time, the plot takes the grid's chosen
+channels; after that it remembers its own.</li>
+<li><b>Window</b> is how much is shown: the last 10 s, 30 s, 1 minute or 5
+minutes.</li>
+<li><b>Pause</b> holds the trace still to be read; readings that arrive while
+paused are not recorded. <b>Resume</b> carries on. <b>Clear</b> starts the trace
+again.</li>
+<li><b>Save CSV…</b> writes what the plot holds: a column of times in seconds
+and a column for each channel.</li>
+</ul>
+
+<p>The plot is drawn from the same value stream as this grid, at the rate the
+device sends it; a spike shorter than a pixel of the window is still drawn.
+Closing Monitor Channels closes the plot.</p>
+
 <h2>CAN Viewer (F4)</h2>
 
 <p>Choose <b>Online → CAN Viewer…</b> or press <b>F4</b>. The viewer

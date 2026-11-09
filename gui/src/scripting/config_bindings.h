@@ -27,7 +27,7 @@
 //   sections/section/addSection/setSection/removeSection
 //   constants/addConstant/removeConstant
 //   mathRows/addMath/removeMath, ops (name -> op number)
-//   conditions/counters/timers/integrators/tables2x16/tables8x8  (read-only)
+//   conditions/counters/timers/integrators/pids/tables/tables2x16/tables8x8  (read-only)
 //   validate
 #pragma once
 

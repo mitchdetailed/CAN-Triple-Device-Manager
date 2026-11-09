@@ -55,7 +55,7 @@ cmake_minimum_required(VERSION 3.21)
 #
 # The two store constants are a firmware value and the GUI's mirror of it;
 # they must agree, and test_firmware_link asserts exactly that.
-project(CANTripleDeviceManager VERSION 1.2.10 LANGUAGES C CXX RC)
+project(CANTripleDeviceManager VERSION 1.3.0 LANGUAGES C CXX RC)
 
 # ---------------------------------------------------------------------------
 # windres cannot live in a path with a space in it
@@ -235,6 +235,12 @@ if(EXISTS "${FIRMWARE_DIR}/src/fw_image.c")
         ${FIRMWARE_DIR}/src/script_exec.c
         ${FIRMWARE_DIR}/src/script_cycles.c
         ${FIRMWARE_DIR}/src/engine_math.c
+        # The device script's frame buffers (bytecode version 2): the CAN
+        # Triple 2.0's own file, compiled here against the 1.x tree's headers,
+        # whose host build hands it the frame opcodes (script_vm.h,
+        # SCRIPT_FRAMES). So the Manager's verifier and simulator run what the
+        # 2.0 runs; a 1.x unit runs version 1 and never sees it.
+        ${FIRMWARE_DIR}/v2/src/script_frames.c
         # The sealed install tunnel: the Builder seals with the same code the
         # device opens with, so the two cannot drift. sha256.c is what seal.c
         # is built from.
@@ -335,6 +341,8 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/model/config_report.cpp
     src/model/config_report.h
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/configuration.h
     src/model/frame_layout.cpp
     src/model/frame_layout.h
@@ -350,9 +358,14 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/model/config_file.h
     src/model/user_paths.h
     src/model/validation.cpp
+    src/model/obd_answers.cpp
     src/model/validation.h
     src/model/unit_target.cpp
     src/model/unit_target.h
+    src/model/target_features.cpp
+    src/model/target_features.h
+    src/model/bundled_firmware.cpp
+    src/model/bundled_firmware.h
     src/ui/access_passwords_dialog.cpp
     src/ui/access_passwords_dialog.h
     src/ui/add_channel_dialog.cpp
@@ -366,6 +379,8 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/ui/check_channels_dialog.cpp
     src/ui/check_channels_dialog.h
     src/ui/communications_dialog.cpp
+    src/ui/obd_answers_dialog.cpp
+    src/model/dbc_export.cpp
     src/ui/communications_dialog.h
     src/ui/conditions_dialog.cpp
     src/ui/conditions_dialog.h
@@ -382,6 +397,8 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/ui/color_item_delegate.h
     src/ui/trimmed_spin_box.h
     src/ui/wheel_guard.h
+    src/ui/field_widths.h
+    src/ui/input_audit.h
     src/ui/window_memory.h
     src/ui/counters_dialog.cpp
     src/ui/counters_dialog.h
@@ -391,6 +408,8 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/ui/timers_dialog.h
     src/ui/integrators_dialog.cpp
     src/ui/integrators_dialog.h
+    src/ui/pid_controllers_dialog.cpp
+    src/ui/pid_controllers_dialog.h
     src/ui/connection_settings_dialog.cpp
     src/ui/connection_settings_dialog.h
     src/ui/options_dialog.cpp
@@ -416,12 +435,15 @@ qt_add_executable(CANTripleDeviceManager WIN32
     src/ui/help_window.cpp
     src/ui/help_window.h
     src/ui/main_window.cpp
+    src/ui/event_log_dialog.cpp
     src/ui/main_window.h
     src/ui/math_dialog.cpp
     src/ui/math_dialog.h
     src/ui/monitor_channel_select_dialog.cpp
     src/ui/monitor_channel_select_dialog.h
     src/ui/monitor_channels_dialog.cpp
+    src/ui/live_plot_dialog.cpp
+    src/model/plot_history.cpp
     src/ui/monitor_channels_dialog.h
     src/ui/section_editor_dialog.cpp
     src/ui/section_editor_dialog.h
@@ -526,6 +548,7 @@ set(HELP_PAGES
     channels.html
     dbc-import.html
     relays.html
+    gateway.html
     math-channels.html
     conditions.html
     constants.html
@@ -533,6 +556,7 @@ set(HELP_PAGES
     counters.html
     timers.html
     integrators.html
+    pid.html
     device-scripts.html
     engine.html
     monitor.html
@@ -590,6 +614,8 @@ qt_add_executable(test_roundtrip
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -598,6 +624,7 @@ qt_add_executable(test_roundtrip
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
     src/model/unit_target.cpp
     # THE DEVICE'S SCRIPT VERIFIER, here because device_mapper.cpp needs it and
     # not because this test asks for it. A Get now KEEPS the compiled script
@@ -649,6 +676,8 @@ qt_add_executable(test_firmware_link
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -656,6 +685,7 @@ qt_add_executable(test_firmware_link
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
     ${FIRMWARE_DIR}/src/engine_core.c
     # The MathOp evaluator, split out of engine_core.c so the script VM can link
     # without the engine. engine_core.c calls into it too, so it travels with it.
@@ -684,6 +714,9 @@ qt_add_executable(test_firmware_link
     ${FIRMWARE_DIR}/src/script_exec.c
     ${FIRMWARE_DIR}/src/script_cycles.c
     ${FIRMWARE_DIR}/src/script_vm.c
+    # Built for the host, the VM above runs version 2 (script_vm.h,
+    # SCRIPT_FRAMES), whose frame buffers are the 2.0's file.
+    ${FIRMWARE_DIR}/v2/src/script_frames.c
     # The main loop's load arithmetic (firmware 1.0.13). Hardware hands it a
     # cycle count; here the test does, which is the only way its sums get run
     # against numbers whose answer is known.
@@ -755,6 +788,8 @@ qt_add_executable(scriptc
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -763,6 +798,7 @@ qt_add_executable(scriptc
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(scriptc PRIVATE ${FIRMWARE_DIR}/include)
 # No Widgets: a compiler has no business linking a GUI toolkit, and keeping it
@@ -782,6 +818,8 @@ qt_add_executable(test_script_compiler
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -790,6 +828,7 @@ qt_add_executable(test_script_compiler
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_script_compiler PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_script_compiler PRIVATE ct_lua Qt6::Core Qt6::Network
@@ -815,6 +854,8 @@ qt_add_executable(test_script_sim
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -823,6 +864,7 @@ qt_add_executable(test_script_sim
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_script_sim PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_script_sim PRIVATE ct_lua Qt6::Core Qt6::Network
@@ -848,6 +890,8 @@ qt_add_executable(test_script_editor
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -856,6 +900,7 @@ qt_add_executable(test_script_editor
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_script_editor PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_script_editor PRIVATE ct_lua Qt6::Widgets Qt6::Core Qt6::Network
@@ -897,6 +942,8 @@ qt_add_executable(test_help_access
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -904,6 +951,7 @@ qt_add_executable(test_help_access
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_help_access PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_help_access
@@ -942,6 +990,8 @@ qt_add_executable(test_firmware_update_dialog
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -949,6 +999,7 @@ qt_add_executable(test_firmware_update_dialog
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_firmware_update_dialog PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_firmware_update_dialog
@@ -972,6 +1023,27 @@ qt_add_executable(test_led_brightness
 )
 target_include_directories(test_led_brightness PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_led_brightness
+    PRIVATE Qt6::Widgets Qt6::SerialPort Qt6::Core Qt6::Network ct_device_core)
+
+# Online → Event Log… (a CAN Triple 2.0 from firmware 2.1.0): the log read in
+# pages from a fake unit that answers as the firmware does, a unit that keeps
+# none, a reply that cannot be read, every record in words, and the window —
+# newest first, and Clear proving the Send password before it clears.
+qt_add_executable(test_event_log_view
+    test/test_event_log_view.cpp
+    test/fake_device_link.h
+    src/ui/event_log_dialog.cpp
+    src/protocol/device_link.cpp
+    src/protocol/device_session.cpp
+    src/protocol/capacity.cpp
+    src/protocol/hardware.cpp
+    src/protocol/framer.cpp
+    src/protocol/cobs.cpp
+    src/model/config_lock.cpp
+    src/model/access_keys.cpp
+)
+target_include_directories(test_event_log_view PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_event_log_view
     PRIVATE Qt6::Widgets Qt6::SerialPort Qt6::Core Qt6::Network ct_device_core)
 
 # Online → USB Mode… and the way back from a SocketCAN adapter: the session
@@ -1076,6 +1148,7 @@ if(EXISTS "${FIRMWARE_DIR}/v2/src/engine_core.c")
         ${FIRMWARE_DIR}/v2/src/can_field.c
         ${FIRMWARE_DIR}/v2/src/script_exec.c
         ${FIRMWARE_DIR}/v2/src/script_vm.c
+        ${FIRMWARE_DIR}/v2/src/script_frames.c
         ${FIRMWARE_DIR}/v2/src/script_cycles.c
         ${FIRMWARE_DIR}/v2/src/label_store.c
     )
@@ -1100,7 +1173,10 @@ qt_add_executable(test_channel_labels
     src/ui/counters_dialog.cpp
     src/ui/timers_dialog.cpp
     src/ui/integrators_dialog.cpp
+    src/ui/pid_controllers_dialog.cpp
     src/ui/tables_dialog.cpp
+    src/model/target_features.cpp
+    src/model/target_features.h
     src/ui/numeric_grid.cpp
     src/ui/axis_setup_dialog.cpp
     src/ui/select_channel_dialog.cpp
@@ -1111,6 +1187,8 @@ qt_add_executable(test_channel_labels
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1119,6 +1197,7 @@ qt_add_executable(test_channel_labels
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_channel_labels PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_channel_labels PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1137,8 +1216,11 @@ qt_add_executable(test_calc_order
     src/ui/counters_dialog.cpp
     src/ui/timers_dialog.cpp
     src/ui/integrators_dialog.cpp
+    src/ui/pid_controllers_dialog.cpp
     src/ui/constants_dialog.cpp
     src/ui/tables_dialog.cpp
+    src/model/target_features.cpp
+    src/model/target_features.h
     src/ui/numeric_grid.cpp
     src/ui/axis_setup_dialog.cpp
     src/ui/select_channel_dialog.cpp
@@ -1150,6 +1232,8 @@ qt_add_executable(test_calc_order
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1158,6 +1242,7 @@ qt_add_executable(test_calc_order
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_calc_order PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_calc_order PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1176,6 +1261,8 @@ qt_add_executable(ct3check
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1186,6 +1273,7 @@ qt_add_executable(ct3check
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(ct3check PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(ct3check PRIVATE ct_lua Qt6::Core Qt6::Gui Qt6::Network
@@ -1236,6 +1324,8 @@ add_dependencies(test_initial_programming CANTripleInitialProgramming fake_openo
 qt_add_executable(test_comms_multiselect
     test/test_comms_multiselect.cpp
     src/ui/communications_dialog.cpp
+    src/ui/obd_answers_dialog.cpp
+    src/model/dbc_export.cpp
     src/protocol/hardware.cpp
     src/ui/section_editor_dialog.cpp
     src/ui/import_dbc_dialog.cpp
@@ -1251,14 +1341,18 @@ qt_add_executable(test_comms_multiselect
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_comms_multiselect PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_comms_multiselect PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1283,6 +1377,7 @@ target_link_libraries(test_comms_multiselect PRIVATE Qt6::Widgets Qt6::Core Qt6:
 qt_add_executable(test_message_type_gating
     test/test_message_type_gating.cpp
     src/ui/section_editor_dialog.cpp
+    src/ui/obd_answers_dialog.cpp
     src/ui/select_channel_dialog.cpp
     src/ui/edit_channel_dialog.cpp
     src/ui/add_channel_dialog.cpp
@@ -1295,14 +1390,18 @@ qt_add_executable(test_message_type_gating
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_message_type_gating PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_message_type_gating PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1328,6 +1427,8 @@ qt_add_executable(test_add_channel_preview
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1336,6 +1437,7 @@ qt_add_executable(test_add_channel_preview
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_add_channel_preview PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_add_channel_preview PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1366,14 +1468,18 @@ qt_add_executable(test_name_limits
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_name_limits PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_name_limits PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1387,6 +1493,18 @@ qt_add_executable(test_hex_input
     test/test_hex_input.cpp
 )
 target_link_libraries(test_hex_input PRIVATE Qt6::Widgets Qt6::Core)
+
+# Every number field and list box shows each of its values whole, in the
+# Fusion themes and in the Windows 11 style alike, and no number field has
+# up/down arrows: the application-wide rule (field_widths.h) installed as main()
+# does, over the kinds of field the editors use. Whether a value shows whole is
+# read off the pixels Qt draws, not the rule's own sums; the --screenshots
+# helper's check (input_audit.h) runs over the same fields. Header-only, so
+# nothing but Qt links.
+qt_add_executable(test_field_widths
+    test/test_field_widths.cpp
+)
+target_link_libraries(test_field_widths PRIVATE Qt6::Widgets Qt6::Core)
 
 # Windows remember their size between runs, and only when main() has enabled
 # it: a dialog hidden at one size opens at it next time, per key; a tiny saved
@@ -1419,6 +1537,8 @@ target_link_libraries(test_monitor_select PRIVATE Qt6::Widgets Qt6::Core)
 qt_add_executable(test_monitor_channels
     test/test_monitor_channels.cpp
     src/ui/monitor_channels_dialog.cpp
+    src/ui/live_plot_dialog.cpp
+    src/model/plot_history.cpp
     src/ui/monitor_channel_select_dialog.cpp
     src/model/channel_list.cpp
     src/protocol/access_state.cpp
@@ -1435,6 +1555,8 @@ qt_add_executable(test_monitor_channels
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1442,6 +1564,7 @@ qt_add_executable(test_monitor_channels
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_monitor_channels PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_monitor_channels PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1475,6 +1598,50 @@ qt_add_executable(test_license_dialogs
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_license_dialogs PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_license_dialogs PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
+    Qt6::SerialPort ct_device_core)
+
+# Which product and firmware a document is made for, and what that lets it use.
+#
+# A document's TARGET decides which of the CAN Triple 2.0's features the editors
+# offer (target_features.h), and File > New makes one for a product as the
+# firmware installed beside the program (bundled_firmware.h). This suite pins the
+# gate's answers and words for an original CAN Triple, an older CAN Triple 2.0
+# and a current one; the newest image of the right board being the one taken
+# from a folder of them; the target's firmware travelling in the file; and a
+# change of target listing what the new one cannot run (checkTargetChange) while
+# a move up lists nothing.
+qt_add_executable(test_target_features
+    test/test_target_features.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1482,10 +1649,284 @@ qt_add_executable(test_license_dialogs
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
-target_include_directories(test_license_dialogs PRIVATE ${FIRMWARE_DIR}/include)
-target_link_libraries(test_license_dialogs PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
-    Qt6::SerialPort ct_device_core)
+target_include_directories(test_target_features PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_target_features PRIVATE Qt6::Core Qt6::Network ct_device_core)
+
+# Lookup tables of one kind (schema 26): 2-axis and 3-axis, each axis with a
+# data type and decimal places of its own (Default: its channel's), the values
+# in the output's. The model, the file and an older document's 2x16 and 8x8
+# migrating into it, every type packed as the unit lays it out, the mapper both
+# ways for a CAN Triple 2.0 from 2.0.12 and down to the fixed tables for any
+# other target, and Check Channels; then, where the 2.0 line's engine is in the
+# tree, random tables of every type mapped by the Manager and run by the unit's
+# own engine (v2_plan_oracle.c, v2o_tables_eval).
+qt_add_executable(test_lookup_tables
+    test/test_lookup_tables.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_lookup_tables PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_lookup_tables PRIVATE Qt6::Core Qt6::Network ct_device_core)
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_lookup_tables PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_lookup_tables PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+
+# Exponential moving averages (the maths op EMA, a CAN Triple 2.0 from 2.0.12):
+# the op in the one table, the target's report deciding where it runs, the
+# mapper both ways and its refusals, Check Channels and the file; then, where
+# the 2.0 line's engine is in the tree, averages mapped by the Manager and run
+# by the unit's own engine (v2_plan_oracle.c, v2o_math_run).
+qt_add_executable(test_math_ema
+    test/test_math_ema.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_math_ema PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_math_ema PRIVATE Qt6::Core Qt6::Network ct_device_core)
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_math_ema PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_math_ema PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+
+# The device script's frame buffers (bytecode version 2, a CAN Triple 2.0 from
+# 2.0.12): the target's report and its features, a transmit message sent by
+# the script alone through the mapper, Check Channels, the summary and the
+# file, the script compiled against the configuration's messages with its RAM
+# counted and its listing; then, where the 2.0 line's engine is in the tree,
+# the Manager's tables and script run by the unit's own engine (v2_plan_oracle.c,
+# v2o_script_run): frames in, replies out, and the RAM its SAVE counts.
+qt_add_executable(test_script_frames
+    test/test_script_frames.cpp
+    src/scripting/script_compiler.cpp
+    src/scripting/script_disassembler.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_script_frames PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_script_frames PRIVATE ct_lua Qt6::Core Qt6::Network)
+# The 2.0 line's library AHEAD of the device core: both define the script VM's
+# C names (script_vm.c, script_frames.c), and the linker takes each from the
+# first library that has it. Behind the core, the 2.0's engine ran the 1.x
+# tree's copy of the verifier and its cost table; ahead of it, the Manager's
+# compiled image is verified and run by the 2.0's own, and every firmware
+# object in the link is the 2.0's (a link map shows it). The core stays after
+# it for anything the 2.0's library does not define.
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_script_frames PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_script_frames PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+target_link_libraries(test_script_frames PRIVATE ct_device_core)
+
+# The CAN Triple 2.0's own device channels (the supply, vehicle sleep, Device
+# Script Running) left out of a configuration for the original CAN Triple: the
+# catalogue, the lists following the target, the mapper's slots and warnings,
+# and a device script that reads one, run on the device's own interpreter.
+qt_add_executable(test_x1_device_channels
+    test/test_x1_device_channels.cpp
+    src/scripting/script_compiler.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/protocol/capacity.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_x1_device_channels PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_x1_device_channels PRIVATE ct_lua Qt6::Core Qt6::Network
+    ct_device_core)
+
+# The gateway's functions (a CAN Triple 2.0 from 2.1.0, store v26): messages
+# sent on a change, on an event and on receipt, alive counters, identifiers
+# received under a mask, vehicle sleep, the checksum rule's algorithms and the
+# maths ops with a memory - the report, the target's gating, the file, the
+# mapper both ways and its refusals, Check Channels; then, where the 2.0 line's
+# engine is in the tree, the Manager's tables run by the unit's own engine
+# (v2_plan_oracle.c, v2o_gateway_run). The 2.0 line's library ahead of the
+# device core, as for test_script_frames.
+qt_add_executable(test_gateway_v2
+    test/test_gateway_v2.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_gateway_v2 PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_gateway_v2 PRIVATE Qt6::Core Qt6::Network)
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_gateway_v2 PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_gateway_v2 PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+target_link_libraries(test_gateway_v2 PRIVATE ct_device_core)
+
+# The PID controllers (a CAN Triple 2.0 from 2.1.0, store v26): the report and
+# the target's gating, the file, the mapper both ways and its refusals, Check
+# Channels, a rename and the report; then, where the 2.0 line's engine is in the
+# tree, the Manager's records run by the unit's own engine (v2o_gateway_run).
+# The 2.0 line's library ahead of the device core, as for test_gateway_v2.
+qt_add_executable(test_pid_controllers
+    test/test_pid_controllers.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_pid_controllers PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_pid_controllers PRIVATE Qt6::Core Qt6::Network)
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_pid_controllers PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_pid_controllers PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+target_link_libraries(test_pid_controllers PRIVATE ct_device_core)
+
+# A device script reading a lookup table (bytecode version 3, a CAN Triple 2.0
+# from 2.1.0): the target, table() compiled against the configuration's tables
+# and its refusals, the listing, kept images; then, where the 2.0 line's engine
+# is in the tree, the script's readings run by the unit against the tables' own.
+# The 2.0 line's library ahead of the device core, as for test_script_frames.
+qt_add_executable(test_script_tables
+    test/test_script_tables.cpp
+    src/scripting/script_compiler.cpp
+    src/scripting/script_disassembler.cpp
+    src/model/target_features.cpp
+    src/model/bundled_firmware.cpp
+    src/model/unit_target.cpp
+    src/protocol/firmware_image.cpp
+    src/protocol/hardware.cpp
+    src/protocol/capacity.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_script_tables PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_script_tables PRIVATE ct_lua Qt6::Core Qt6::Network)
+if(TARGET ct_v2_plan_oracle)
+    target_link_libraries(test_script_tables PRIVATE ct_v2_plan_oracle)
+    target_compile_definitions(test_script_tables PRIVATE CT_HAS_V2_ORACLE=1)
+endif()
+target_link_libraries(test_script_tables PRIVATE ct_device_core)
 
 # What a DBC signal is imported as: underscores become spaces.
 #
@@ -1500,6 +1941,34 @@ target_link_libraries(test_license_dialogs PRIVATE Qt6::Widgets Qt6::Core Qt6::N
 # file's spelling and the substitution sits at the one point where a signal
 # becomes a CHANNEL - the import dialog's editable name column. This suite pins
 # both halves together, because either alone looks fine.
+# DBC export: a bus written as a .dbc reads back, through Import DBC's own
+# parser and conversions, as the rows it was written from.
+qt_add_executable(test_dbc_export
+    test/test_dbc_export.cpp
+    src/model/dbc_export.cpp
+    src/model/access_keys.cpp
+    src/model/channel_catalog.cpp
+    src/model/comms_template.cpp
+    src/model/config_lock.cpp
+    src/model/config_report.cpp
+    src/model/frame_layout.cpp
+    src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
+    src/model/dbc_import.cpp
+    src/model/device_mapper.cpp
+    src/model/plan_budget.cpp
+    src/protocol/capacity.cpp
+    src/model/secure_file.cpp
+    src/model/config_file.cpp
+    src/model/user_paths.cpp
+    src/model/validation.cpp
+    src/model/obd_answers.cpp
+)
+target_include_directories(test_dbc_export PRIVATE ${FIRMWARE_DIR}/include)
+target_link_libraries(test_dbc_export PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
+    ct_device_core) # device_mapper.cpp - see test_roundtrip
+
 qt_add_executable(test_dbc_names
     test/test_dbc_names.cpp
     src/ui/import_dbc_dialog.cpp
@@ -1513,6 +1982,8 @@ qt_add_executable(test_dbc_names
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1521,6 +1992,7 @@ qt_add_executable(test_dbc_names
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_dbc_names PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_dbc_names PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1552,6 +2024,8 @@ qt_add_executable(test_channel_source
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1560,6 +2034,7 @@ qt_add_executable(test_channel_source
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_channel_source PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_channel_source PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1585,6 +2060,8 @@ qt_add_executable(test_json_format
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1593,6 +2070,7 @@ qt_add_executable(test_json_format
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_json_format PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_json_format PRIVATE Qt6::Core Qt6::Network Qt6::Widgets
@@ -1624,14 +2102,18 @@ qt_add_executable(test_frame_layout
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_frame_layout PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_frame_layout PRIVATE Qt6::Core Qt6::Network Qt6::Widgets
@@ -1654,6 +2136,8 @@ target_link_libraries(test_frame_layout PRIVATE Qt6::Core Qt6::Network Qt6::Widg
 qt_add_executable(test_comms_template
     test/test_comms_template.cpp
     src/ui/communications_dialog.cpp
+    src/ui/obd_answers_dialog.cpp
+    src/model/dbc_export.cpp
     src/protocol/hardware.cpp
     src/ui/section_editor_dialog.cpp
     src/ui/import_dbc_dialog.cpp
@@ -1669,14 +2153,18 @@ qt_add_executable(test_comms_template
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_comms_template PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_comms_template PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1714,6 +2202,8 @@ qt_add_executable(test_script_examples
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1722,10 +2212,19 @@ qt_add_executable(test_script_examples
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_script_examples PRIVATE ${FIRMWARE_DIR}/include)
 target_compile_definitions(test_script_examples PRIVATE
     CT_EXAMPLES_DIR="${CMAKE_SOURCE_DIR}/examples/scripts")
+# The CAN Triple 2.0's cost table and budget, read as text: every example is
+# held to that unit's budget too. Only where the 2.0 line's source is in the
+# tree: a public clone carries its firmware as binaries, not headers, and holds
+# the examples to the CAN Triple's costs alone.
+if(EXISTS "${FIRMWARE_DIR}/v2/include/script_vm.h")
+    target_compile_definitions(test_script_examples PRIVATE
+        CT_V2_SCRIPT_VM_H="${FIRMWARE_DIR}/v2/include/script_vm.h")
+endif()
 target_link_libraries(test_script_examples PRIVATE ct_lua Qt6::Core Qt6::Network
     ct_device_core)
 
@@ -1745,6 +2244,8 @@ qt_add_executable(test_tables
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1753,6 +2254,7 @@ qt_add_executable(test_tables
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_tables PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_tables PRIVATE Qt6::Widgets Qt6::Core Qt6::Network
@@ -1772,6 +2274,8 @@ qt_add_executable(test_lua
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
@@ -1780,6 +2284,7 @@ qt_add_executable(test_lua
     src/model/config_file.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_lua PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_lua PRIVATE ct_lua Qt6::Core Qt6::Network
@@ -1806,6 +2311,8 @@ qt_add_executable(test_protection
     test/test_protection.cpp
     src/protocol/access_state.cpp
     src/ui/communications_dialog.cpp
+    src/ui/obd_answers_dialog.cpp
+    src/model/dbc_export.cpp
     src/protocol/hardware.cpp
     src/ui/section_editor_dialog.cpp
     src/ui/import_dbc_dialog.cpp
@@ -1822,14 +2329,18 @@ qt_add_executable(test_protection
     src/model/config_report.cpp
     src/model/frame_layout.cpp
     src/model/configuration.cpp
+    src/model/lookup_table.cpp
+    src/model/lookup_table.h
     src/model/dbc_import.cpp
     src/model/device_mapper.cpp
     src/model/plan_budget.cpp
     src/protocol/capacity.cpp
     src/model/secure_file.cpp
     src/model/config_file.cpp
+    src/model/target_features.cpp
     src/model/user_paths.cpp
     src/model/validation.cpp
+    src/model/obd_answers.cpp
 )
 target_include_directories(test_protection PRIVATE ${FIRMWARE_DIR}/include)
 target_link_libraries(test_protection PRIVATE Qt6::Widgets Qt6::Core Qt6::Network

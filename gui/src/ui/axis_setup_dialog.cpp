@@ -139,6 +139,8 @@ AxisSetupDialog::~AxisSetupDialog()
 
 CellSpec AxisSetupDialog::cellSpec() const
 {
+    if (m_axis.spec)
+        return m_axis.spec(channelField(m_channelEdit));
     const Channel c = m_config->catalog().findByName(channelField(m_channelEdit));
     if (c.isValid())
         return {c.minValue, c.maxValue, qBound(0, c.decimalPlaces, 8), true};

@@ -734,6 +734,112 @@ and gates frames with its engine digit by digit, asks it the requirement
 check, and installs a sealed package that carries one; `test_firmware_v2`
 holds the 2.0's record.
 
+## The gateway functions (1.3.0)
+
+Mitch, 2026-11-02, after a review of what a CAN gateway is usually asked for:
+"create a fork, up by 0.1.0 and apply all capable functionality to the
+gateways". Manager 1.3.0 with CAN Triple 2.0 firmware 2.1.0 (store v26, schema
+28); the CAN Triple's firmware is unchanged. Each function is a
+`TargetFeature` since "2.1.0" (target_features.h) read from the capacity
+report's flags, so the editor greys it, says why, and Check Channels refuses it
+on a target that lacks it; a document that uses none writes the file it always
+did (each new JSON key only when set). The firmware's `v2/README.md`, "The
+gateway functions", has the engine side.
+
+- **Transmit modes, alive counters, identifier masks.** `CommsSection::txMode`
+  (Standard, OnChange, OnEvent, OnReceipt, OnRequest), `txGapMs`,
+  `txRepeats`, `txHeartbeat`, `txSourceBus`/`txSourceMessage`,
+  `txKeepLength`; `counter*`; `rxMasked`/`rxIdMask`/`rxIdChannel`. The mapper
+  writes a `MessageOptionConfig` (table 18) for each section that
+  `hasMessageOptions()`, sorted by message index, and a Get folds them back.
+- **Any transmit period** (both lines): the rate box takes a rate or a
+  period; `transmitPeriodMs` is authoritative when set.
+- **The checksum rule.** `crcAlgorithm`, `crcWidth`, `crcBitOffset`,
+  `crcNegate`, `crcNibbles`, `crcDataIds`, and the Length and DataId elements.
+  `Crc8Config` in wire_structs.h is a 46-byte superset; each unit takes its
+  slice (a 1.x unit `CRC8_1X_RECORD_BYTES`, a 2.0 before v26 the v22 slices, a
+  v26 one the rest too), so a link test sends `CRC8_1X_RECORD_BYTES`, never
+  `sizeof`. Likewise `ControlCanPayload` (13 bytes with `idle_ms`) goes at
+  `CONTROL_CAN_V1_BYTES` to a unit without `CAPACITY_CAN_BUS_SLEEP`.
+- **Vehicle sleep**: `BusConfig::sleepIdleMs`; the device channels Device
+  Asleep and Device CAN1..3 Idle Time (extended device ids 48..51).
+- **Maths ops 32..36** (Rate of change, Slew limit, Hold, Peak hold, Trough
+  hold), gated as `MemoryMaths`.
+- **Diagnostic answers** (`TxMode::OnRequest`, `diag*` fields): a plain
+  transmit section is the answer; the mapper shares one `MSGRX_DIAG_REQUEST`
+  receive message per bus, format and request address among the answers that
+  use it, flags the section's own message `MSGTX_DIAG_RESPONSE` (not a
+  transmit row), and writes a `UdsConfig` with `UDSFLAG_RESPONDER` whose
+  `request[]` is the match bytes then the fixed bytes. A Get skips the request
+  messages and folds the records back into their sections. A transmit row ADDS
+  its offset, so an OBD answer row carries J1979's offset negated
+  (`obd_answers.cpp`, found by the oracle run). Each bus's responder buffer is
+  counted after the tester's (`planUdsBytes`).
+- **OBD-II…** (Communications; `ui/obd_answers_dialog.*`,
+  `model/obd_answers.*`): 22 mode 01 PIDs with their J1979 scaling, the
+  supported-PID bitmaps derived from the PIDs answered, 01 01, 03/04/07, 09 00,
+  09 02 and 09 0A, as ordinary On Request sections; Check Channels warns when
+  the bitmaps drift from what is answered.
+- **UDS request channels**: `CommsSection::udsRequestRows`, transmit rows laid
+  over the request's bytes; a Get folds the request message's rows into them
+  before the response's replace `rows`.
+- **The event log** (Online → Event Log…; `device_session::readEventLog` in
+  pages of `EVLOG_READ_MAX`, `clearEventLog` behind the Send password,
+  `ui/event_log_dialog.*`).
+- **DBC export** (Communications → Export DBC…; `model/dbc_export.*`): the
+  importer's inverse — Motorola start bits back to the MSB, transmit offsets
+  negated back, compound identifiers as one multiplexor, value names, floats,
+  cycle times, FD frame formats — leaving out, with a note, what a DBC cannot
+  carry or a marking withholds. `test_dbc_export` reads the file back through
+  `parseDbc` and the import's conversions.
+- **Live plot** (Monitor Channels → Plot…; `ui/live_plot_dialog.*`,
+  `model/plot_history.*`): up to eight lanes, each scaled to its window, drawn
+  a pixel column at a time (first, lowest, highest, last), CSV out.
+- **The script language** (compiler only, so every firmware that runs scripts
+  runs it): `& | ~ << >> //` onto the VM's existing AND/OR/XOR, MUL, DIV and
+  FLOOR, and functions of the script's own, compiled at each call
+  (script_compiler.h, "FUNCTIONS"). `test_script_compiler` checks them against
+  real Lua 5.4 (`runInLua`).
+- **PID controllers** (Calculations → PID Controllers…; `PidRow`,
+  `Configuration::pidRows`, JSON "pidControllers" written only when there are
+  some; `ui/pid_controllers_dialog.*`). The mapper writes a `PidConfig` (table
+  19, `DeviceTable::Pid`) per active row, a fixed setpoint or gain as
+  `SIG_MSG_NONE` beside its constant, and a Get folds them back. Gated as
+  `PidControllers` (the target's PID table); the menu item opens while a
+  document holds rows for a target without them, so they can be removed.
+  `test_pid_controllers` runs the records through the 2.0 engine.
+- **table() in device scripts** (bytecode version 3, `ScriptTables`):
+  `ScriptSymbols::tables` maps each mapped `TableDef` by its output channel's
+  name; `parseTable` emits `SCRIPT_OP_TABLE` with one register per axis; the
+  image is version 3 when its CODE holds one (a trial compile does not count).
+  The simulator reads the mapping's Defs and chunks (`setTables`) through the
+  2.0's `script_table_eval`, so its answer is the unit's. A channel only the
+  script writes still needs a reader in the configuration to get a slot.
+  `test_script_tables` (the unit's script readings against the tables' own
+  bits) and `test_script_sim`.
+- **Device Script Running** (extended device id 52), a boolean catalogue row
+  published from 2.1.0 like the sleep channels.
+- **Invert…** (Tables; `invertTable` in lookup_table.h, `InvertTableDialog` in
+  tables_dialog.cpp): a new table reading one the other way round along a chosen
+  axis — at the table's own values for a 1-axis table (exact), else evenly
+  spaced over a range, each line inverted on its own, held past its ends, and
+  refused where a line rises and falls. `test_lookup_tables` `testInvert`.
+
+**The read classification.** Every new read command had to join
+`DeviceLink::isReadResponse` and `echoesRequestRange`; Phase C's
+`CMD_READ_MSG_OPTIONS` did not (the eighth time a read has been missed), and
+`ConfigTransfer::planClassificationFaultForTest` had not caught it because it
+built a 1.x plan only. It now fills every table a full 2.0 target has, and
+`test_roundtrip` runs it for one. `CMD_READ_PID_CFG` joined both lists in the
+edit that added it.
+
+**Tests.** `test_gateway_v2` maps each function and runs the tables through
+the 2.0 engine compiled for the host (`v2_plan_oracle.c`,
+`v2o_gateway_run`), device-channel lists included; `test_firmware_v2` pins
+every new wire value against the firmware's headers; `test_event_log_view`,
+`test_message_type_gating`, `test_comms_template` and `test_monitor_channels`
+cover the dialogs.
+
 ## Options
 
 Tools → Options… (`src/ui/options_dialog.*`; Mitch, 2026-10-09) holds what
@@ -1114,6 +1220,24 @@ such a unit charges the CAN Triple's table, and so does the Manager.
 and the budget against the firmware's own table; `test_script_sim` checks the
 simulator charges and stops per target.
 
+From firmware 2.0.12 the extension also states the device script's **bytecode
+version** and its **frame buffers** (`script_version`, the links' limits and the
+frame opcodes' costs). Version 2 lets a script link messages of the
+configuration — a receive message as a buffer of its frames, a transmit message
+as the bytes it sends (`buffer()`, `message()`, `send()` in Lua) — through a
+link table after the code and the opcodes 0x40..0x4A. The Manager reads
+`DeviceCapacity::scriptVersion` and the limits, puts the frame opcodes' costs
+into `scriptCosts` at their opcodes, and offers the feature where
+`TargetFeature::ScriptFrames` says so: the compiler resolves a message by its
+Communications name (`MappingResult::messageToSection`), emits version 2 only
+for a script that links something, and refuses frames for any other target; a
+transmit section may be sent by the script alone (`CommsSection::scriptSent`,
+`MSGTX_SCRIPT_ONLY`, schema 27). The buffers' RAM is the unit's working memory,
+so `planBufferBytes` counts it beside the UDS buffers. The VM the Manager links
+is the CAN Triple 1.x tree's, which runs version 2 in its host build only,
+through the 2.0's own `script_frames.c`; a 1.x unit runs version 1.
+`test_script_frames` runs a Manager-compiled script on the 2.0's engine.
+
 The extension ends with **`crc8_features`**: what the unit's Transmit CRC8 does
 beyond the CAN Triple's. A 2.0 states two bits, each also meaning byte positions
 0..63 for the stamp and a Data element (`DeviceCapacity::crc8MaxByte()`, 7
@@ -1301,13 +1425,15 @@ flash size ST writes into every part, and the debug ID code — a 1.x's part say
 (`DeviceHardware::siliconMismatch()`) is an image running on the wrong board.
 The *board revision* and its hardware options (`HW_FEAT_*`), from a
 machine-readable board descriptor burned into OTP after the manufacturing record
-when there is one, otherwise the family's first revision. It also carries the
-running firmware and bootloader versions, which until now only
+when there is one. Otherwise the options are the family's defaults, and the
+revision is the record's HW Version where it reads as one of the family's
+(`2.01`: `HW_REV_SOURCE_RECORD`, from 2.1.0), else the family's first. It also
+carries the running firmware and bootloader versions, which until now only
 `FW_UPDATE_STATUS` gave, behind the Get password. A feature bit means the board
 has the hardware AND the running firmware drives it, so a host gates on the bit
 alone. Everything in the reply a host test can reach — the descriptor checks
 (magic, format, family and CRC; anything else reads as no descriptor), the fold
-of descriptor and defaults, the masking — is `hw_identity.c`, free of the HAL and
+of descriptor, record and defaults, the masking — is `hw_identity.c`, free of the HAL and
 compiled into `test_firmware_link`; only the register reads are in the board's
 glue.
 
@@ -1355,8 +1481,8 @@ is meant to grow and a host one release ahead of the unit must still be able to
 Send. Half an entry is refused. `CMD_CLEAR_CONFIG` empties the list along with
 the tables it belonged to.
 
-The Manager maps the new channels like the others (every device channel gets a
-slot on every Send). It writes the list as an optional step after the header's
+The Manager maps the new channels like the others (every device channel of the
+configuration's product gets a slot on every Send; see below). It writes the list as an optional step after the header's
 list, and a Get reads it as an optional step. Firmware before 1.0.15 NACKs both
 with `ERR_INVALID_CMD`, and both steps take that quietly
 (`ConfigTransfer::deviceLacked`) instead of listing a skipped step. Every unit
@@ -1384,6 +1510,23 @@ In `test_firmware_link`, `testTxDroppedDeviceChannels` pins the wire rules and
 the stored record, `testExtendedDeviceChannelsTransfer` the Send and Get round
 trip against units with and without the pair, and the Builder's end-to-end test
 the stream's shape, opened with the fleet key.
+
+The list's later entries are the CAN Triple 2.0's alone: the supply readings
+(ids 44 to 47), vehicle sleep (48 to 51) and Device Script Running (52). The
+catalogue marks them `Channel::canTriple2Only`, and they are its last rows. A
+configuration made for the original CAN Triple (`!DeviceCapacity::
+isCanTriple2()`) neither maps nor offers them: each would take one of its 1000
+channel slots to read 0, since that line is frozen at 1.0.16 and will never
+publish them. The mapper gives one a slot only when the configuration reads
+it, and then warns that it reads 0; a user channel of the same name, from a
+file older than the device channel, keeps its own slot and is never pointed at
+by the list. The channel lists follow the target through
+`ChannelCatalog::setForCanTriple2`, which the Configuration sets wherever its
+target changes, while `findByName` and `isDeviceChannel` still know every
+name. A device script's `sig()` of one the mapping left out compiles to the 0
+it reads there, with a warning, and `setSig()` of one is refused. Every other
+slot stays where it was, so nothing a CAN Triple configuration sends moves.
+`test_x1_device_channels`.
 
 ### Sending to a CAN Triple 2.0
 

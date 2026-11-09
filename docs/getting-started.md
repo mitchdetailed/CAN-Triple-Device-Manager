@@ -2,7 +2,7 @@
 
 This page takes you from a bare device to live values on screen. The program is offline-first: steps 1–3 need no hardware at all, and only step 4 touches the device.
 
-The program opens on a **start page** with nothing loaded. Choose **New Configuration**, **Open Configuration…** (or a file from the **Recent** list beneath), **Connect to Device…** or **Get Configuration from Device**; the same commands are in the **File** and **Online** menus. Until a configuration is open — by New, Open or Get — the commands that edit one are greyed out, and resting the pointer on a greyed item says why. The device-only commands (Device Status, CAN Viewer, Update Firmware, Send Secure Configuration and the rest) work without one.
+The program opens on a **start page** with nothing loaded. Choose **New CAN Triple 2.0 Configuration** or **New CAN Triple Configuration**, **Open Configuration…** (or a file from the **Recent** list beneath), **Connect to Device…** or **Get Configuration from Device**; the same commands are in the **File** and **Online** menus. Until a configuration is open — by New, Open or Get — the commands that edit one are greyed out, and resting the pointer on a greyed item says why. The device-only commands (Device Status, CAN Viewer, Update Firmware, Send Secure Configuration and the rest) work without one.
 
 Every window remembers the size you left it at — the editors for a single row included — and the main window its place on the screen, for the next time it opens. The sizes are kept in `Settings\windows.ini` beside the program, so they are the same for everyone who uses this machine; delete the file to start from the defaults.
 
@@ -22,7 +22,7 @@ If the port refuses to open or the Test fails, see [Troubleshooting](troubleshoo
 
 ## 2. Create a configuration
 
-Choose **New Configuration** on the start page, or **File → New**. Then define what travels on each bus:
+Choose **New CAN Triple 2.0 Configuration** or **New CAN Triple Configuration** on the start page, or the same under **File → New**, for the kind of unit it will run on: the CAN Triple 2.0's features are offered only in a configuration made for one (see [A CAN Triple or a CAN Triple 2.0](files.md#product)). **Ctrl+N** makes the kind of unit on the cable. Then define what travels on each bus:
 1. **Connections → Communications…** opens the Communications Setup dialog, with one tab per bus (CAN 1 / CAN 2 / CAN 3) and a Passwords tab for the configuration's four Message Passwords. Set each bus's mode and rate, and add *sections* — the receive and transmit messages — with **New…** or **Import DBC…**. See [Communications: Messages &amp; Sections](communications.md) and [DBC Import](dbc-import.md).
 2. Each message carries channel rows that place a channel's bits in the frame. Channels are created as you need them — there is no predefined catalogue. See [Channels](channels.md).
 3. Optionally add on-device calculations from the **Calculations** menu: [Math Channels](math-channels.md), [User Conditions](conditions.md), [Constants](constants.md), [Lookup Tables](tables.md), [Up/Down Counters](counters.md), [Timers](timers.md) and [Integrators](integrators.md).

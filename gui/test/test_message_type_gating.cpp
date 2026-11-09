@@ -37,9 +37,12 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QStringList>
+#include <QRadioButton>
+#include <QTableWidget>
 #include <QTabWidget>
 #include <QTreeWidget>
 #include <QTimer>
@@ -50,6 +53,7 @@
 #include "../src/model/comms_types.h"
 #include "../src/model/configuration.h"
 #include "../src/ui/add_channel_dialog.h"
+#include "../src/ui/obd_answers_dialog.h"
 #include "../src/ui/section_editor_dialog.h"
 #include "../src/ui/select_channel_dialog.h"
 
@@ -357,6 +361,64 @@ void testBrsFollowsCanFd()
     CHECK(!oldBrs->isHidden() && !oldBrs->isEnabled() && oldBrs->isChecked());
 }
 
+// Transmission: Device Script (CommsSection::scriptSent): a transmit message's,
+// on a target that runs frame buffers (a CAN Triple 2.0 from 2.0.12); the rate
+// greyed while it is chosen, since send() is its rate; never a UDS request's.
+QRadioButton *radioNamed(QWidget &w, const QString &text)
+{
+    for (QRadioButton *r : w.findChildren<QRadioButton *>())
+        if (r->text().remove(QLatin1Char('&')) == text)
+            return r;
+    return nullptr;
+}
+
+void testTransmissionByTheDeviceScript()
+{
+    Configuration config;
+    buildConfig(config);
+    DeviceCapacity cap = DeviceCapacity::builtIn();
+    cap.labelBytes = 32;
+    cap.scriptVersion = 2;
+    cap.scriptMaxLinks = 16;
+    cap.scriptMaxDepth = 32;
+    cap.scriptMaxSends = 8;
+    cap.scriptFramePool = 8192;
+    config.setCapacity(cap);
+    SectionEditorDialog dialog(&config, twoRowMessage(SectionDevice::TransmitMessage), 0, {}, -1);
+    QComboBox *combo = deviceCombo(dialog);
+    QRadioButton *cyclic = radioNamed(dialog, QStringLiteral("Cyclic"));
+    QRadioButton *script = radioNamed(dialog, QStringLiteral("Device Script"));
+    REQUIRE(combo && cyclic && script);
+    CHECK(cyclic->isChecked() && !script->isChecked() && script->isEnabled());
+    combo->setCurrentIndex(combo->findData(int(SectionDevice::UdsRequest)));
+    CHECK(!script->isEnabled()); // a UDS request's frames are the transport's
+    combo->setCurrentIndex(combo->findData(int(SectionDevice::TransmitMessage)));
+    CHECK(script->isEnabled());
+    script->setChecked(true);
+    QComboBox *rate = nullptr;
+    for (QComboBox *c : dialog.findChildren<QComboBox *>())
+        if (c->findText(QStringLiteral("200 Hz")) >= 0)
+            rate = c;
+    REQUIRE(rate);
+    CHECK(!rate->isEnabled());
+    REQUIRE(clickOk(dialog));
+    CHECK(dialog.result() == QDialog::Accepted);
+    CHECK(dialog.section().scriptSent && dialog.section().cyclic);
+
+    // Opened again it is still chosen; and on a target without frame buffers
+    // the choice is greyed, with the reason, unless the message already has it.
+    SectionEditorDialog again(&config, dialog.section(), 0, {}, -1);
+    QRadioButton *againScript = radioNamed(again, QStringLiteral("Device Script"));
+    REQUIRE(againScript);
+    CHECK(againScript->isChecked());
+    Configuration older;
+    buildConfig(older);
+    SectionEditorDialog oldDialog(&older, twoRowMessage(SectionDevice::TransmitMessage), 0, {}, -1);
+    QRadioButton *oldScript = radioNamed(oldDialog, QStringLiteral("Device Script"));
+    REQUIRE(oldScript);
+    CHECK(!oldScript->isEnabled() && oldScript->toolTip().contains(QLatin1String("CAN Triple 2.0")));
+}
+
 // ---------------------------------------------------------------- UDS Request
 
 // The UDS Request group: shown for that message type alone, with the Base
@@ -403,6 +465,26 @@ void testUdsRequestControls()
     combo->setCurrentIndex(combo->findData(int(SectionDevice::UdsRequest)));
     CHECK(!group->isHidden());
     std::puts("  UDS Request       group follows the kind");
+    // Its request's channels (2.1.0): greyed on this target, which packs none.
+    auto *requestRows = dialog.findChild<QListWidget *>(QStringLiteral("udsRequestRows"));
+    auto *requestAdd = dialog.findChild<QPushButton *>(QStringLiteral("udsRequestAdd"));
+    REQUIRE(requestRows && requestAdd);
+    CHECK(!requestRows->isEnabled() && !requestAdd->isEnabled());
+    CHECK(requestRows->toolTip().contains(QStringLiteral("CAN Triple 2.0")));
+    {
+        Configuration packing;
+        buildConfig(packing);
+        DeviceCapacity packs = cap;
+        packs.canFeatures |= CAPACITY_CAN_UDS_REQUEST_CHANNELS;
+        packing.setCapacity(packs);
+        CommsSection withRow = s;
+        withRow.udsRequestRows << s.rows.first();
+        SectionEditorDialog packingDialog(&packing, withRow, 0, {}, -1);
+        auto *rowsThere = packingDialog.findChild<QListWidget *>(QStringLiteral("udsRequestRows"));
+        REQUIRE(rowsThere);
+        CHECK(rowsThere->isEnabled() && rowsThere->count() == 1
+              && rowsThere->item(0)->text().startsWith(QStringLiteral("Speed")));
+    }
     // Typed: the bytes, the identifier, the length.
     QLineEdit *request = nullptr, *response = nullptr;
     for (QLineEdit *e : group->findChildren<QLineEdit *>()) {
@@ -425,6 +507,146 @@ void testUdsRequestControls()
           && dialog.section().udsRequest == QByteArray::fromHex("2EF1900102")
           && dialog.section().udsResponseAddress == 0x18DAF110
           && dialog.section().messageLengthBytes == 20 && dialog.section().rows.size() == 2);
+}
+
+// ------------------------------------------------------- a diagnostic answer
+
+// A target that answers diagnostic requests (2.1.0).
+DeviceCapacity answeringTarget()
+{
+    DeviceCapacity cap = DeviceCapacity::builtIn();
+    cap.canFeatures |= CAPACITY_CAN_UDS_REQUESTS | CAPACITY_CAN_DIAG_RESPONDER;
+    cap.tables.resize(int(DeviceTable::Uds) + 1);
+    cap.tables[int(DeviceTable::Uds)] = TableCapacity{32, int(sizeof(UdsConfig))};
+    return cap;
+}
+
+// On Request: the Diagnostic Answer group shown for it alone, the Base Address
+// and Message Length relabelled, the rate not read; Usual fills the answer's
+// first bytes from the request; OK keeps the request, the bytes, the addresses
+// and a channel length past 8 on a classic bus. A target without it greys the
+// choice with the reason.
+void testDiagAnswerControls()
+{
+    Configuration config;
+    buildConfig(config);
+    config.setCapacity(answeringTarget());
+    watchRefusals(true);
+    CommsSection s = twoRowMessage(SectionDevice::TransmitMessage);
+    s.txMode = CommsSection::TxMode::OnRequest;
+    s.diagRequest = QByteArray::fromHex("010C");
+    s.diagFixed = QByteArray::fromHex("410C");
+    s.messageLengthBytes = 4;
+    SectionEditorDialog dialog(&config, s, 0, {}, -1);
+    QRadioButton *onRequest = radioNamed(dialog, QStringLiteral("On Request"));
+    QRadioButton *cyclic = radioNamed(dialog, QStringLiteral("Cyclic"));
+    QGroupBox *group = nullptr;
+    for (QGroupBox *g : dialog.findChildren<QGroupBox *>())
+        if (g->title() == QStringLiteral("Diagnostic Answer"))
+            group = g;
+    REQUIRE(onRequest && cyclic && group);
+    CHECK(onRequest->isChecked() && onRequest->isEnabled() && !group->isHidden());
+    bool answerId = false, channelBytes = false;
+    for (QLabel *l : dialog.findChildren<QLabel *>()) {
+        answerId = answerId || l->text() == QStringLiteral("Answer ID :");
+        channelBytes = channelBytes || l->text() == QStringLiteral("Channel Bytes :");
+    }
+    CHECK(answerId && channelBytes);
+    QComboBox *rate = nullptr;
+    for (QComboBox *c : dialog.findChildren<QComboBox *>())
+        if (c->findText(QStringLiteral("200 Hz")) >= 0)
+            rate = c;
+    REQUIRE(rate);
+    CHECK(!rate->isEnabled());
+    cyclic->setChecked(true);
+    CHECK(group->isHidden() && rate->isEnabled());
+    onRequest->setChecked(true);
+    CHECK(!group->isHidden());
+    std::puts("  Diagnostic Answer group follows the mode");
+    QLineEdit *request = nullptr, *fixed = nullptr, *length = nullptr;
+    for (QLineEdit *e : dialog.findChildren<QLineEdit *>()) {
+        if (e->placeholderText() == QStringLiteral("01 0C"))
+            request = e;
+        else if (e->placeholderText() == QStringLiteral("41 0C"))
+            fixed = e;
+        else if (e->text() == QStringLiteral("4"))
+            length = e;
+    }
+    QCheckBox *functional = nullptr;
+    for (QCheckBox *c : group->findChildren<QCheckBox *>())
+        if (c->text() == QStringLiteral("Functional ID :"))
+            functional = c;
+    QPushButton *usual = button(dialog, QStringLiteral("Usual"));
+    REQUIRE(request && fixed && length && functional && usual);
+    CHECK(request->text() == QStringLiteral("01 0C") && fixed->text() == QStringLiteral("41 0C"));
+    request->setText(QStringLiteral("09 02"));
+    usual->click();
+    CHECK(fixed->text() == QStringLiteral("49 02"));
+    fixed->setText(QStringLiteral("49 02 01"));
+    functional->setChecked(false);
+    length->setText(QStringLiteral("17")); // the VIN's characters, as channels: past 8 on classic
+    REQUIRE(clickOk(dialog));
+    if (!g_refusal.isEmpty())
+        std::puts(qPrintable(QStringLiteral("  refused: ") + g_refusal));
+    CHECK(dialog.result() == QDialog::Accepted);
+    const CommsSection &out = dialog.section();
+    CHECK(out.isDiagAnswer() && out.diagRequest == QByteArray::fromHex("0902")
+          && out.diagFixed == QByteArray::fromHex("490201") && !out.diagFunctional
+          && out.diagRequestAddress == 0x7E0 && out.messageLengthBytes == 17 && out.cyclic);
+
+    // A request of more than a frame is refused at OK.
+    SectionEditorDialog longer(&config, out, 0, {}, -1);
+    for (QLineEdit *e : longer.findChildren<QLineEdit *>())
+        if (e->placeholderText() == QStringLiteral("01 0C"))
+            e->setText(QStringLiteral("01 02 03 04 05 06 07 08"));
+    g_refusal.clear();
+    REQUIRE(clickOk(longer));
+    QApplication::processEvents();
+    CHECK(longer.result() != QDialog::Accepted && g_refusal.contains(QStringLiteral("1 to 7 bytes")));
+    watchRefusals(false);
+
+    // A target without it: greyed with the reason, the group never shown.
+    Configuration older;
+    buildConfig(older);
+    SectionEditorDialog oldDialog(&older, twoRowMessage(SectionDevice::TransmitMessage), 0, {}, -1);
+    QRadioButton *oldRequest = radioNamed(oldDialog, QStringLiteral("On Request"));
+    REQUIRE(oldRequest);
+    CHECK(!oldRequest->isEnabled() && oldRequest->toolTip().contains(QLatin1String("CAN Triple 2.0")));
+}
+
+// Communications > OBD-II…: a channel chosen answers its PID; the answers made
+// are named apart from the bus's.
+void testObdAnswersDialog()
+{
+    Configuration config;
+    buildConfig(config);
+    config.setCapacity(answeringTarget());
+    ObdAnswersDialog dialog(&config, 0);
+    auto *table = dialog.findChild<QTableWidget *>();
+    REQUIRE(table != nullptr);
+    int rpmRow = -1;
+    for (int r = 0; r < table->rowCount(); ++r)
+        if (table->item(r, 0)->data(Qt::UserRole).toInt() == 0x0C)
+            rpmRow = r;
+    REQUIRE(rpmRow >= 0);
+    auto *combo = qobject_cast<QComboBox *>(table->cellWidget(rpmRow, 3));
+    REQUIRE(combo != nullptr);
+    CHECK(table->item(rpmRow, 0)->checkState() == Qt::Unchecked);
+    combo->setCurrentIndex(combo->findData(QStringLiteral("Rpm")));
+    CHECK(table->item(rpmRow, 0)->checkState() == Qt::Checked);
+    const ObdAnswerSpec spec = dialog.spec();
+    CHECK(spec.pids.size() == 1 && spec.pids[0].first == 0x0C
+          && spec.pids[0].second == QStringLiteral("Rpm") && !spec.addresses.extended);
+    const QList<CommsSection> answers = dialog.answers({QStringLiteral("OBD 01 00 PIDs supported")});
+    bool renamed = false, rpm = false;
+    for (const CommsSection &a : answers) {
+        renamed = renamed || a.name == QStringLiteral("OBD 01 00 PIDs supported 2");
+        rpm = rpm || (a.name == QStringLiteral("OBD 01 0C Engine speed") && a.rows.size() == 1
+                      && a.rows[0].channelName == QStringLiteral("Rpm"));
+    }
+    CHECK(renamed && rpm);
+    combo->setCurrentIndex(0); // "(not answered)"
+    CHECK(table->item(rpmRow, 0)->checkState() == Qt::Unchecked && dialog.spec().pids.isEmpty());
 }
 
 // ---------------------------------------------------------------- the picker
@@ -523,7 +745,12 @@ void testTheCrcChannelPickerStillOffersNew()
     Configuration config;
     buildConfig(config);
     SectionEditorDialog dialog(&config, twoRowMessage(SectionDevice::TransmitCrc8), 0, {}, -1);
-    QPushButton *select = button(dialog, QStringLiteral("Select…"));
+    // The checksum's own Select…: the dialog has others (an alive counter's
+    // channel, a masked receive's identifier channel), each its own picker.
+    QPushButton *select = nullptr;
+    for (QPushButton *b : dialog.findChildren<QPushButton *>())
+        if (b->text() == QStringLiteral("Select…") && b->toolTip().contains(QStringLiteral("checksum")))
+            select = b;
     REQUIRE(select != nullptr);
     bool found = false;
     const QStringList buttons =
@@ -647,7 +874,10 @@ int main(int argc, char **argv)
     testOffKeepsItsChannels();
     testARelayStillDropsItsChannels();
     testBrsFollowsCanFd();
+    testTransmissionByTheDeviceScript();
     testUdsRequestControls();
+    testDiagAnswerControls();
+    testObdAnswersDialog();
     testCompoundIdentifiers();
     testATransmitRowCannotInventAChannel();
     testAReceiveRowStillCan();

@@ -26,7 +26,7 @@ Anything unlocked with a password stays unlocked only while the computer stays c
 
 ## Termination
 
-The first boards (revision 2.00) cannot switch their 120 Ω termination resistors. With one of them connected, the **Termination Resistor** setting in [Communications Setup](communications.md) is greyed out. Fit a 120 Ω resistor at each end of the bus instead. The setting is kept in the configuration for units that can switch it.
+Each bus's 120 Ω termination resistor is switched by the **Termination Resistor** setting in [Communications Setup](communications.md), from firmware 2.1.0. Earlier CAN Triple 2.0 firmware assumed the first boards, whose termination switches cannot turn on, so with it connected the setting is greyed out: update the firmware, or fit a 120 Ω resistor at each end of the bus. The setting is kept in the configuration either way.
 
 ## CAN FD data rates
 
@@ -45,10 +45,10 @@ power-up. It catches a cranking dip that the average smooths away.</td></tr>
 <tr><td>Device Supply Voltage Maximum</td><td>The highest single reading since
 power-up.</td></tr>
 <tr><td>Device USB Supply Voltage</td><td>The 5 V the USB port provides:
-about 5.3 V with a computer connected, 0 without one.</td></tr>
+about 5 V with a computer connected, 0 without one.</td></tr>
 </table>
 
-The minimum and maximum count only while a supply is connected. A unit running from USB alone, or one whose supply has just been unplugged, does not record 0 V as its minimum. The CAN Triple (1.x) does not measure its supply: these channels read 0 there, and **Monitor Channels** leaves them out when one is connected.
+With a computer connected, the unit runs from USB whenever its supply is under 6 V or missing. Its supply input then reads only what leaks onto it, so **Device Supply Voltage** reads 0 and the power light gives no supply warning. The minimum and maximum count only while a supply is connected: a unit running from USB alone, or one whose supply has just been unplugged, records nothing. A dip under 6 V that recovers within half a second, such as cranking with a computer connected, still counts toward the minimum. The CAN Triple (1.x) does not measure its supply: a configuration made for it does not offer these channels, and **Monitor Channels** leaves them out when one is connected.
 
 ## The lights
 
@@ -65,7 +65,9 @@ power on.</td></tr>
 <tr><td>Amber</td><td>An update has arrived and been checked. It installs at the
 next restart; the light stays amber while it installs.</td></tr>
 <tr><td>Red</td><td>The supply is out of range: under 8 V or over
-32 V for more than half a second.</td></tr>
+32 V for more than half a second. Not while the unit runs from USB (a
+supply under 6 V, or none, with a computer connected): the rows below
+apply then.</td></tr>
 <tr><td>Red, flashing</td><td>Something needs attention: the stored configuration
 belongs to another unit, the device script is not running (it stopped on an error,
 or this firmware refused it), or the unit restarted on its own in the last minute
@@ -170,9 +172,25 @@ With firmware 2.0.3 or later a CAN Triple 2.0 keeps up to 16 KB of notes about i
 
 With firmware 2.0.4 or later a CAN Triple 2.0 makes [UDS requests](communications.md#uds) as a diagnostic tester: single and multi-frame requests, single and multi-frame responses, flow control both ways, eight-byte frames on a classic or an FD bus. Up to 32 requests on the default plan, and as many as the configuration asks for beyond it; each bus's reassembly buffer, the largest request or response on the bus, comes out of the working memory beside the references, which the fit check and Check Channels count.
 
+<a id="tables"></a>
+
+## Lookup tables
+
+With firmware 2.0.12 or later a CAN Triple 2.0 runs [lookup tables](tables.md) of one, two or three axes — X; X and Y; X, Y and Z, a grid at each Z site — of up to 64 sites on each axis, as many as its memory holds, and keeps every number in the type the table says: each axis's sites in their own data type and decimal places (or their input channel's, on Default), the values in the output channel's. A unit on an earlier firmware runs the CAN Triple's tables, of up to 16 sites or 8 × 8, in floats, and no 3-axis ones. The configuration format changed with 2.0.12: a unit updated to it needs its configuration sent once more.
+
 ## Device scripts
 
 A CAN Triple 2.0 runs [device scripts](device-scripts.md) on its floating-point hardware and charges them its own costs, which it reports to the Device Manager; the script editor shows and simulates with them when the document's target is a CAN Triple 2.0. See "The budget" in Device Scripts.
+
+<a id="gateway"></a>
+
+## Gateway functions
+
+Firmware 2.1.0 adds the [Gateway Functions](gateway.md): transmit messages sent On Change, On Event, On Receipt or On Request; alive counters; receive messages that take a range of identifiers through a mask; checksums of CRC-16, Sum and XOR kinds; vehicle sleep; answering diagnostic requests and OBD-II scan tools; live values in UDS requests; five maths operations with a memory; and an [event log](online.md#event-log). A frame of more than eight bytes bound for a classic bus is dropped and counted in its Tx Dropped channel rather than cut short. Vehicle sleep adds the device channels **Device Asleep** and **Device CAN1**–**3 Idle Time**.
+
+It also runs [PID controllers](pid.md), closed loops of its own that no script budget limits; lets a [device script](device-scripts.md#tables) read a lookup table at inputs of its own (bytecode version 3); and publishes **Device Script Running**, 1 while a script runs and 0 once it has stopped. A configuration made for the CAN Triple (1.x) offers none of these device channels.
+
+The configuration format changed with 2.1.0: a unit updated to it needs its configuration sent once more, as with 2.0.12.
 
 ## Updating its firmware
 

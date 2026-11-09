@@ -337,6 +337,27 @@ bool readUsbMode(DeviceLink *link, UsbModeInfo *out, QString *error);
 bool setUsbMode(DeviceLink *link, quint8 mode, bool store, QString *error,
                 quint8 *errCode = nullptr);
 
+// The unit's event log (CMD_READ/CLEAR_EVENT_LOG, a CAN Triple 2.0 from
+// firmware 2.1.0): what happened to it, kept across power cycles. `supported`
+// is false on firmware that keeps none, every CAN Triple 1.x among it, and the
+// read still succeeds. `records` are every one held, oldest first.
+struct EventLogState {
+    bool supported = false;
+    EventLogHeader header{};
+    QList<EventRecord> records;
+};
+// One reply: its header and the whole records after it.
+bool parseEventLogPage(const QByteArray &payload, EventLogHeader *header,
+                       QList<EventRecord> *records);
+bool readEventLog(DeviceLink *link, EventLogState *out, QString *error);
+// Empty the log (it keeps one record, that it was cleared). Gated as a Send
+// is: *errCode ERR_LOCKED wants the Send password.
+bool clearEventLog(DeviceLink *link, QString *error, quint8 *errCode = nullptr);
+// A record in words: what happened ("CAN 2 went bus-off"), and what its
+// detail says ("3 times since the last record").
+QString eventLogWhat(const EventRecord &r);
+QString eventLogDetail(const EventRecord &r);
+
 // There is deliberately no writeDeviceInfo(). OTP has no erase: a double-word
 // spent is spent for the life of the part, so a wire command able to write one
 // would be a way to destroy a field permanently by accident — over a serial

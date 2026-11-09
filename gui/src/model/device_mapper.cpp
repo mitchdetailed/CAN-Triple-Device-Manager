@@ -8,6 +8,7 @@
 
 #include "configuration.h"
 #include "dbc_import.h" // storageTypeForRange — one sizing rule for both directions
+#include "lookup_table.h" // packTable / unpackTable: tables of any shape
 #include "plan_budget.h"
 
 // The DEVICE's script verifier, compiled in — not a host-side reimplementation
@@ -90,16 +91,19 @@ RetainedScript scriptImageFromChunks(const QVector<ScriptChunk> &chunks, int sig
         return out;
     }
 
-    // Trim to the image the compiler emitted: header + code_bytes, with the
-    // chunk padding dropped. This is what makes the round trip BYTE-IDENTICAL
-    // rather than merely equivalent — the padding is a function of the chunk
-    // size, so re-chunking a trimmed image reproduces the original chunks
-    // exactly, while re-chunking a padded one would grow the image by a chunk
-    // every trip through a device. The verifier above has already proven the
-    // length fits.
+    // Trim to the image the compiler emitted: header + code_bytes, and in
+    // bytecode version 2 the link table after the code (script_vm.h, FRAMES),
+    // with the chunk padding dropped. This is what makes the round trip
+    // BYTE-IDENTICAL rather than merely equivalent — the padding is a function
+    // of the chunk size, so re-chunking a trimmed image reproduces the original
+    // chunks exactly, while re-chunking a padded one would grow the image by a
+    // chunk every trip through a device. The verifier above has already proven
+    // the length fits, links and all.
     ScriptHeader header{};
     std::memcpy(&header, raw.constData(), sizeof(header));
-    out.image = raw.left(int(sizeof(ScriptHeader) + header.code_bytes));
+    const qint64 links =
+        header.version >= SCRIPT_VERSION_FRAMES ? qint64(header.links) * qint64(sizeof(ScriptLink)) : 0;
+    out.image = raw.left(int(sizeof(ScriptHeader) + header.code_bytes + links));
     return out;
 }
 
@@ -523,21 +527,57 @@ static void noteIfNameClipped(MappingResult &r, int busIdx, const QString &name,
 // Validation says the same at Check Channels, as an error per element.
 static QString crc8Unsupported(const CommsSection &section, const DeviceCapacity &cap)
 {
+    const QString needs2 = QStringLiteral("needs a CAN Triple 2.0");
+    // The checksum rule (store v26): a CAN Triple 2.0 from firmware 2.1.0.
+    const QString needsRule = cap.isCanTriple2()
+                                  ? QStringLiteral("needs CAN Triple 2.0 firmware 2.1.0 or later")
+                                  : needs2;
     // More elements than a rule takes there: 15 in a CAN Triple's one record,
     // up to 70 on a CAN Triple 2.0 whose rules run on into more (long rules).
     if (int(section.crcElements.size()) > cap.crc8MaxElements())
-        return QStringLiteral("a CRC recipe of %1 elements").arg(section.crcElements.size());
+        return QStringLiteral("a CRC recipe of %1 elements %2").arg(section.crcElements.size()).arg(needs2);
     if (section.crcByteLocation > cap.crc8MaxByte())
-        return QStringLiteral("CRC byte location %1").arg(section.crcByteLocation);
+        return QStringLiteral("CRC byte location %1 %2").arg(section.crcByteLocation).arg(needs2);
+    if (!cap.crc8Algorithms()) {
+        if (section.crcAlgorithm != CHKALGO_CRC)
+            return QStringLiteral("a %1 checksum %2")
+                .arg(section.crcAlgorithm == CHKALGO_SUM ? QStringLiteral("SUM") : QStringLiteral("XOR"),
+                     needsRule);
+        if (section.crcWidth != 8)
+            return QStringLiteral("a %1-bit checksum %2").arg(section.crcWidth).arg(needsRule);
+        if (section.crcBitOffset != 0)
+            return QStringLiteral("a checksum starting at bit %1 of its byte %2")
+                .arg(section.crcBitOffset)
+                .arg(needsRule);
+        if (section.crcNegate || section.crcNibbles)
+            return QStringLiteral("a negated or nibble checksum %1").arg(needsRule);
+    }
     for (const CommsSection::CrcElement &el : section.crcElements) {
         if (el.type == CommsSection::CrcElement::IdAll && !cap.crc8WholeId())
-            return QStringLiteral("the whole-identifier CRC element");
+            return QStringLiteral("the whole-identifier CRC element %1").arg(needs2);
         if (el.type == CommsSection::CrcElement::DataRun && !cap.crc8DataRuns())
-            return QStringLiteral("a run of frame bytes in the CRC");
+            return QStringLiteral("a run of frame bytes in the CRC %1").arg(needs2);
         if (el.type == CommsSection::CrcElement::Data && el.value > cap.crc8MaxByte())
-            return QStringLiteral("CRC element frame byte %1").arg(el.value);
+            return QStringLiteral("CRC element frame byte %1 %2").arg(el.value).arg(needs2);
+        if ((el.type == CommsSection::CrcElement::Length
+             || el.type == CommsSection::CrcElement::DataId)
+            && !cap.crc8Algorithms())
+            return QStringLiteral("the %1 CRC element %2")
+                .arg(el.type == CommsSection::CrcElement::Length ? QStringLiteral("frame length")
+                                                                  : QStringLiteral("Data ID"),
+                     needsRule);
     }
     return QString();
+}
+
+// Whether a recipe names a Data ID (CRC8_ELEM_DATAID), whose sixteen IDs then
+// go in a record of their own after the rule's (store v26).
+static bool crc8HasDataId(const CommsSection &section)
+{
+    return std::any_of(section.crcElements.cbegin(), section.crcElements.cend(),
+                       [](const CommsSection::CrcElement &el) {
+                           return el.type == CommsSection::CrcElement::DataId;
+                       });
 }
 
 // A CRC element in a record's two bytes (wire_structs.h, CRC8_ELEM_*), and back.
@@ -550,6 +590,12 @@ static void crc8Encode(const CommsSection::CrcElement &el, quint8 *type, quint8 
         *type = CRC8_ELEM_ID_ALL;
         *value = quint8((qBound(0, el.value, 4) & CRC8_IDALL_BYTES_MASK)
                         | (el.lsbFirst ? CRC8_IDALL_LSB_FIRST : 0));
+    } else if (el.type == CommsSection::CrcElement::Length) {
+        *type = CRC8_ELEM_LENGTH;
+        *value = 0;
+    } else if (el.type == CommsSection::CrcElement::DataId) {
+        *type = CRC8_ELEM_DATAID;
+        *value = quint8((el.value & CRC8_DATAID_BYTE_MASK) | (el.highNibble ? CRC8_DATAID_HIGH : 0));
     } else {
         *type = quint8(el.type);
         *value = quint8(el.value & 0xFF);
@@ -567,6 +613,13 @@ static CommsSection::CrcElement crc8Decode(quint8 t, quint8 v)
         el.type = CommsSection::CrcElement::IdAll;
         el.value = qMin(int(v & CRC8_IDALL_BYTES_MASK), 4);
         el.lsbFirst = (v & CRC8_IDALL_LSB_FIRST) != 0;
+    } else if (t == CRC8_ELEM_LENGTH) {
+        el.type = CommsSection::CrcElement::Length;
+        el.value = 0;
+    } else if (t == CRC8_ELEM_DATAID) {
+        el.type = CommsSection::CrcElement::DataId;
+        el.value = v & CRC8_DATAID_BYTE_MASK;
+        el.highNibble = (v & CRC8_DATAID_HIGH) != 0;
     } else {
         el.type = t == CRC8_ELEM_ID    ? CommsSection::CrcElement::Id
                   : t == CRC8_ELEM_RAW ? CommsSection::CrcElement::Raw
@@ -579,11 +632,13 @@ static CommsSection::CrcElement crc8Decode(quint8 t, quint8 v)
 // The records a CRC8 rule of `elements` elements takes on `cap`: one, or where
 // a record holds 8 (crc8LongRules, a CAN Triple 2.0 from its store v22), one
 // per 8 of them.
-static int crc8RecordsFor(int elements, const DeviceCapacity &cap)
+static int crc8RecordsFor(int elements, const DeviceCapacity &cap, bool dataId = false)
 {
+    // A Data ID list (store v26) is one record more, the rule's last.
+    const int list = (dataId && cap.crc8Algorithms()) ? 1 : 0;
     if (!cap.crc8LongRules() || elements <= CRC8_V2_RECORD_ELEMENTS)
-        return 1;
-    return (elements + CRC8_V2_RECORD_ELEMENTS - 1) / CRC8_V2_RECORD_ELEMENTS;
+        return 1 + list;
+    return (elements + CRC8_V2_RECORD_ELEMENTS - 1) / CRC8_V2_RECORD_ELEMENTS + list;
 }
 
 // A rule's records, appended to `out`: its own (`head`'s fields, the whole
@@ -716,7 +771,10 @@ MappingResult mapToDevice(const Configuration &config)
     const int maxRelays = cap.limitOf(DeviceTable::Relays);
     const int maxTables2x16 = cap.limitOf(DeviceTable::Tables2x16Def);
     const int maxTables8x8 = cap.limitOf(DeviceTable::Tables8x8Def);
+    const int maxTableDefs = cap.limitOf(DeviceTable::TableDefs);
+    const int maxTableChunks = cap.limitOf(DeviceTable::TableData);
     const int maxIntegrators = cap.limitOf(DeviceTable::Integrators);
+    const int maxPid = cap.limitOf(DeviceTable::Pid);
     const int maxCrc8 = cap.limitOf(DeviceTable::Crc8);
 
     // Device labels are MAX_CHANNEL_NAME_BYTES UTF-8 bytes — 31, since the
@@ -746,6 +804,18 @@ MappingResult mapToDevice(const Configuration &config)
         QString where;
     };
     QList<PendingTrigger> pendingTriggers;
+    // The same for a message options record (store v26) whose `source` names a
+    // User Condition (On Event, by its output channel) or a receive message
+    // (On Receipt, by bus and section name): resolved once both are numbered.
+    struct PendingOption {
+        int optIdx;
+        bool event;   // On Event: a condition; otherwise On Receipt: a message
+        QString name; // the condition's output channel, or the message's name
+        int bus;      // On Receipt: 1..3
+        QString where;
+    };
+    QList<PendingOption> pendingOptions;
+    const int maxOptions = cap.limitOf(DeviceTable::MsgOptions);
 
     // (bus, lower-cased section name) -> the message index it landed at, for the
     // "was received" / "was transmitted" comparisons a User Condition can carry.
@@ -759,6 +829,9 @@ MappingResult mapToDevice(const Configuration &config)
     // the same rule the device applies to two receive rows sharing a CAN ID.
     // Validation reports the ambiguity rather than this silently picking.
     QHash<QString, int> messageIndexByBusName;
+    // The diagnostic request addresses' receive messages, one per bus, format
+    // and identifier ("bus:extended:id"), however many answers share one.
+    QHash<QString, int> diagAddresses;
 
     QHash<QByteArray, QString> truncatedLabels;
     auto checkLabelCollision = [&](const QString &channelName) {
@@ -870,7 +943,31 @@ MappingResult mapToDevice(const Configuration &config)
                 // for a target that would ignore it.
                 msg.tx_trigger_flags =
                     (section.fd && !section.brs && cap.brsPerMessage()) ? MSGTX_NO_BRS : 0;
-                if (!section.cyclic) {
+                // Sent by the device script alone: never due on its own, so no
+                // trigger is resolved for it. Only to a target that knows the
+                // bit — an older one would send the message on its period.
+                // A message sent on a change, an event or receipt (store v26) is
+                // none of these: its options record says how (below).
+                if (section.isDiagAnswer()) {
+                    // A diagnostic answer (2.1.0): never due on its own; its
+                    // responder record, below, says what brings it.
+                    if (cap.diagResponder())
+                        msg.tx_trigger_flags |= MSGTX_DIAG_RESPONSE;
+                    else
+                        r.errors.append(QStringLiteral(
+                            "%1: answering diagnostic requests needs a CAN Triple 2.0 with "
+                            "firmware 2.1.0 or later (see File > Target Firmware)").arg(where));
+                } else if (section.txMode != CommsSection::TxMode::Standard) {
+                    // nothing here: the record is a plain one, its option decides
+                } else if (section.scriptSent) {
+                    if (cap.scriptFrames())
+                        msg.tx_trigger_flags |= MSGTX_SCRIPT_ONLY;
+                    else
+                        r.errors.append(QStringLiteral(
+                            "%1: sent by the device script, which this configuration's target "
+                            "does not do (a CAN Triple 2.0 on firmware 2.0.12 or later)")
+                                            .arg(where));
+                } else if (!section.cyclic) {
                     if (section.transmitCondition.isEmpty()) {
                         // Refused rather than silently sent as cyclic. The
                         // section says "only transmit on a condition" and names
@@ -885,7 +982,10 @@ MappingResult mapToDevice(const Configuration &config)
                     }
                 }
                 msg.src_bus = quint8(busIdx + 1);
-                msg.dlc = quint8(qBound(0, section.messageLengthBytes, section.fd ? 64 : 8));
+                // A diagnostic answer's frame is cut into the transport's frames
+                // however long it is, so up to 64 bytes on a classic bus too.
+                msg.dlc = quint8(qBound(0, section.messageLengthBytes,
+                                        (section.fd || section.isDiagAnswer()) ? 64 : 8));
                 // An explicit period (set on Get) is authoritative and survives
                 // the round-trip exactly; otherwise derive it from the rate.
                 // The 5 ms floor is the device's own: the transmit scheduler
@@ -895,10 +995,161 @@ MappingResult mapToDevice(const Configuration &config)
                 msg.period_ms = section.transmitPeriodMs > 0
                                     ? quint16(qBound(5, section.transmitPeriodMs, 65535))
                                     : quint16(qMax(5, 1000 / rate));
+                // On Change: the period is its heartbeat, and 0 none.
+                if (section.txMode == CommsSection::TxMode::OnChange && !section.txHeartbeat)
+                    msg.period_ms = 0;
                 const int msgIdx = r.tables.messages.size();
                 messageIndexByBusName.insert(messageRefKey(busIdx + 1, section.name),
                                              msgIdx);
+                r.messageToSection.insert(msgIdx, section.name.trimmed());
                 r.tables.messages.append(msg);
+
+                // A DIAGNOSTIC ANSWER (store v26, firmware 2.1.0): a responder
+                // record binding the message to the request it answers, and the
+                // request's addresses as receive messages flagged
+                // MSGRX_DIAG_REQUEST, one per bus, format and identifier however
+                // many answers share it (every PID of an ECU arrives on 0x7E0).
+                if (section.isDiagAnswer() && cap.diagResponder()) {
+                    const auto addressIdx = [&](quint32 id) -> int {
+                        const QString key = QStringLiteral("%1:%2:%3")
+                                                .arg(busIdx + 1)
+                                                .arg(section.extended ? 1 : 0)
+                                                .arg(id);
+                        const auto it = diagAddresses.constFind(key);
+                        if (it != diagAddresses.constEnd())
+                            return it.value();
+                        if (r.tables.messages.size() >= maxMessages) {
+                            r.errors.append(QStringLiteral("%1: device message table is full (%2)")
+                                                .arg(where).arg(maxMessages));
+                            return -1;
+                        }
+                        CanMessageConfig rq{};
+                        rq.can_id = id & (section.extended ? 0x1FFFFFFFu : 0x7FFu);
+                        rq.flags = (busOn ? MSGFLAG_ACTIVE : 0)
+                                   | (section.extended ? MSGFLAG_EXTENDED : 0);
+                        rq.src_bus = quint8(busIdx + 1);
+                        rq.dlc = 8;
+                        rq.tx_trigger_cond = TX_TRIGGER_COND_NONE;
+                        rq.tx_trigger_flags = MSGRX_DIAG_REQUEST;
+                        const int idx = r.tables.messages.size();
+                        fillMessageLabel(rq,
+                                         QStringLiteral("Diagnostic request 0x%1")
+                                             .arg(QString::number(rq.can_id, 16).toUpper()),
+                                         r.tables.messageLabels, idx, msgLabelBudget);
+                        r.tables.messages.append(rq);
+                        diagAddresses.insert(key, idx);
+                        return idx;
+                    };
+                    const int physical = addressIdx(section.diagRequestAddress);
+                    const int functional =
+                        section.diagFunctional ? addressIdx(section.diagFunctionalAddress) : -2;
+                    if (r.tables.uds.size() >= cap.limitOf(DeviceTable::Uds)) {
+                        r.errors.append(QStringLiteral("%1: device UDS table is full (%2)")
+                                            .arg(where).arg(cap.limitOf(DeviceTable::Uds)));
+                    } else if (physical >= 0 && functional != -1) {
+                        UdsConfig uc{};
+                        uc.request_msg = quint16(physical);
+                        uc.functional_msg = functional >= 0 ? quint16(functional) : SIG_MSG_NONE;
+                        uc.response_msg = quint16(msgIdx);
+                        uc.status_signal_idx = SIG_MSG_NONE;
+                        if (!section.diagCountChannel.isEmpty()) {
+                            const int count = signalFor(section.diagCountChannel);
+                            if (count >= maxSignals)
+                                r.errors.append(QStringLiteral("%1: device signal table is full (%2)")
+                                                    .arg(where).arg(maxSignals));
+                            else
+                                uc.status_signal_idx = quint16(count);
+                        }
+                        uc.flags = UDSFLAG_ACTIVE | UDSFLAG_RESPONDER
+                                   | (section.diagPadByte >= 0 ? UDSFLAG_PAD : 0);
+                        uc.pad_byte = quint8(qBound(0, section.diagPadByte, 255));
+                        const QByteArray request = section.diagRequest.left(DIAG_REQUEST_MAX);
+                        const QByteArray fixed =
+                            section.diagFixed.left(UDS_REQUEST_MAX - int(request.size()));
+                        uc.request_len = quint8(request.size());
+                        uc.reserved = quint8(fixed.size());
+                        memcpy(uc.request, request.constData(), size_t(request.size()));
+                        memcpy(uc.request + request.size(), fixed.constData(), size_t(fixed.size()));
+                        r.tables.uds.append(uc);
+                    }
+                }
+
+                // THE GATEWAY'S FUNCTIONS (store v26, firmware 2.1.0): how the
+                // message goes beyond Cyclic and Triggered, and its alive
+                // counter, in a message options record bound to it by index —
+                // appended right behind it, so the table is in msg_idx order
+                // as the unit wants it.
+                if (section.hasMessageOptions()) {
+                    using Mode = CommsSection::TxMode;
+                    const bool moded = section.txMode != Mode::Standard;
+                    if ((moded && !cap.txModes()) || (section.counterEnabled && !cap.aliveCounters())) {
+                        r.errors.append(QStringLiteral(
+                            "%1: %2 needs a CAN Triple 2.0 with firmware 2.1.0 or later (see "
+                            "File > Target Firmware)")
+                                            .arg(where,
+                                                 !moded ? QStringLiteral("an alive counter")
+                                                 : section.txMode == Mode::OnChange
+                                                     ? QStringLiteral("sending on a change")
+                                                 : section.txMode == Mode::OnEvent
+                                                     ? QStringLiteral("sending on an event")
+                                                     : QStringLiteral("sending on receipt")));
+                    } else if (r.tables.msgOptions.size() >= maxOptions) {
+                        r.errors.append(QStringLiteral("%1: device message options table is full (%2)")
+                                            .arg(where).arg(maxOptions));
+                    } else {
+                        MessageOptionConfig o{};
+                        o.msg_idx = quint16(msgIdx);
+                        o.flags = MSGOPT_ACTIVE;
+                        o.source = 0xFFFF;
+                        o.dest_signal_idx = SIG_MSG_NONE;
+                        o.tx_mode = section.txMode == Mode::OnChange    ? TXMODE_ON_CHANGE
+                                    : section.txMode == Mode::OnEvent   ? TXMODE_ON_EVENT
+                                    : section.txMode == Mode::OnReceipt ? TXMODE_ON_RECEIPT
+                                                                        : TXMODE_NONE;
+                        o.gap_ms = quint16(qBound(0, section.txGapMs, 65535));
+                        o.repeats = quint8(qBound(1, section.txRepeats, 255));
+                        if (section.txMode == Mode::OnReceipt && section.txKeepLength)
+                            o.flags |= MSGOPT_KEEP_LENGTH;
+                        if (section.counterEnabled) {
+                            // In the section's byte order, as its channels are.
+                            o.flags |= MSGOPT_COUNTER;
+                            if (section.alignment == SectionAlignment::Normal)
+                                o.flags |= MSGOPT_COUNTER_MOTOROLA;
+                            o.counter_start = quint16(qBound(0, section.counterStartBit, 511));
+                            o.counter_bits = quint8(qBound(1, section.counterBits, MSGOPT_COUNTER_BITS_MAX));
+                            o.counter_min = quint16(qBound(0, section.counterMin, 0xFFFF));
+                            o.counter_max = quint16(qBound(0, section.counterMax, 0xFFFF));
+                            o.counter_step = quint8(qBound(1, section.counterStep, 255));
+                            if (!section.counterChannel.isEmpty()) {
+                                // The unit writes the value each frame went
+                                // with: generated, like a CRC8 rule's channel.
+                                const int dest = signalFor(section.counterChannel);
+                                if (dest >= maxSignals)
+                                    r.errors.append(QStringLiteral("%1: device signal table is full (%2)")
+                                                        .arg(where).arg(maxSignals));
+                                else
+                                    o.dest_signal_idx = quint16(dest);
+                            }
+                        }
+                        const int optIdx = int(r.tables.msgOptions.size());
+                        if (section.txMode == Mode::OnEvent) {
+                            if (section.transmitCondition.isEmpty())
+                                r.errors.append(QStringLiteral(
+                                    "%1: On Event transmit with no User Condition selected").arg(where));
+                            else
+                                pendingOptions.append({optIdx, true, section.transmitCondition, 0, where});
+                        } else if (section.txMode == Mode::OnReceipt) {
+                            if (section.txSourceBus < 1 || section.txSourceBus > 3
+                                || section.txSourceMessage.trimmed().isEmpty())
+                                r.errors.append(QStringLiteral(
+                                    "%1: On Receipt transmit with no received message selected").arg(where));
+                            else
+                                pendingOptions.append({optIdx, false, section.txSourceMessage,
+                                                       section.txSourceBus, where});
+                        }
+                        r.tables.msgOptions.append(o);
+                    }
+                }
 
                 // Transmit CRC8: the section's checksum recipe becomes one
                 // Crc8Config bound to the message record just appended — emitted
@@ -910,7 +1161,9 @@ MappingResult mapToDevice(const Configuration &config)
                 if (section.isCrc8()) {
                     // The records this rule takes: one, or on a target whose
                     // records hold 8 elements, one per 8 of them.
-                    const int crcRecords = crc8RecordsFor(int(section.crcElements.size()), cap);
+                    const bool dataId = crc8HasDataId(section);
+                    const int crcRecords =
+                        crc8RecordsFor(int(section.crcElements.size()), cap, dataId);
                     if (r.tables.crc8.size() + crcRecords > maxCrc8) {
                         r.errors.append(QStringLiteral("%1: device CRC8 table is full (%2)")
                                             .arg(where).arg(maxCrc8));
@@ -926,8 +1179,7 @@ MappingResult mapToDevice(const Configuration &config)
                                             .arg(where));
                     } else if (const QString what = crc8Unsupported(section, cap);
                                !what.isEmpty()) {
-                        r.errors.append(QStringLiteral("%1: %2 needs a CAN Triple 2.0")
-                                            .arg(where, what));
+                        r.errors.append(QStringLiteral("%1: %2").arg(where, what));
                     } else {
                         // The CRC channel's value slot. The DEVICE writes it (the
                         // composer publishes each stamped frame's checksum there),
@@ -957,6 +1209,33 @@ MappingResult mapToDevice(const Configuration &config)
                                 cc.flags |= CRC8FLAG_REF_IN;
                             if (section.crcRefOut)
                                 cc.flags |= CRC8FLAG_REF_OUT;
+                            // THE CHECKSUM RULE (store v26): the algorithm, its
+                            // width and high bytes, where its LSB is, and in the
+                            // section's byte order, as a channel's. Only to a
+                            // target that runs it (crc8Unsupported refused the
+                            // rest); every other target's record ends before
+                            // these bytes, and takes the CRC-8 at byte_location
+                            // they leave zero.
+                            if (cap.crc8Algorithms()) {
+                                const int width = section.crcAlgorithm == CHKALGO_CRC
+                                                      ? (section.crcWidth > 8 ? 16 : 8)
+                                                      : qBound(4, section.crcWidth, 16);
+                                cc.algo_width = chkAlgoWidth(quint8(section.crcAlgorithm),
+                                                             quint8(width == 8 ? 0 : width));
+                                cc.poly_hi = quint8((section.crcPolynomial >> 8) & 0xFF);
+                                cc.init_hi = quint8((section.crcInitValue >> 8) & 0xFF);
+                                cc.xor_hi = quint8((section.crcFinalXor >> 8) & 0xFF);
+                                cc.start_bit = quint16(qBound(0, section.crcByteLocation, 63) * 8
+                                                       + qBound(0, section.crcBitOffset, 7));
+                                if (section.alignment == SectionAlignment::Normal)
+                                    cc.flags |= CHKFLAG_MOTOROLA;
+                                if (section.crcNegate)
+                                    cc.flags |= CHKFLAG_NEGATE;
+                                if (section.crcNibbles)
+                                    cc.flags |= CHKFLAG_NIBBLES;
+                                if (dataId)
+                                    cc.flags |= CHKFLAG_DATAID;
+                            }
                             // The elements, in the target's record form: one
                             // record of up to CRC8_MAX_ELEMENTS, or on a CAN
                             // Triple 2.0 whose records hold 8 (store v22) the
@@ -977,6 +1256,23 @@ MappingResult mapToDevice(const Configuration &config)
                                 crc8Encode(section.crcElements.at(e), &types[e], &values[e]);
                             appendCrc8Rule(&r.tables.crc8, cc, types, values,
                                            cap.crc8LongRules());
+                            // The Data ID list, the rule's last record: the IDs
+                            // for counter values 0..7 in its element types and
+                            // 8..15 in its values (the 2.0's protocol.h, "THE
+                            // CHECKSUM RULE"). Missing IDs are 0.
+                            if (cc.flags & CHKFLAG_DATAID) {
+                                Crc8Config ids{};
+                                ids.msg_idx = cc.msg_idx;
+                                ids.flags = CRC8FLAG_CONTINUATION | CHKFLAG_DATAID;
+                                for (int k = 0; k < CRC8_DATAID_COUNT; ++k) {
+                                    const quint8 id = quint8(section.crcDataIds.value(k, 0) & 0xFF);
+                                    if (k < CRC8_V2_RECORD_ELEMENTS)
+                                        ids.elem_type[k] = id;
+                                    else
+                                        ids.elem_value[k - CRC8_V2_RECORD_ELEMENTS] = id;
+                                }
+                                r.tables.crc8.append(ids);
+                            }
                         }
                     }
                 }
@@ -1265,7 +1561,51 @@ MappingResult mapToDevice(const Configuration &config)
                 noteIfNameClipped(r, busIdx, section.name, msgLabelBudget);
                 fillMessageLabel(req, section.name, r.tables.messageLabels, udsRequestIdx,
                                  msgLabelBudget);
+                r.messageToSection.insert(udsRequestIdx, section.name.trimmed());
                 r.tables.messages.append(req);
+
+                // Its channels over the request's bytes (2.1.0): transmit
+                // signals bound to the request message, as a transmit
+                // message's are to it, laid out over the request's bytes in the
+                // section's byte order; the unit packs them as it goes.
+                if (!section.udsRequestRows.isEmpty() && !cap.udsRequestChannels())
+                    r.errors.append(QStringLiteral(
+                        "%1: channels in a UDS request need a CAN Triple 2.0 with firmware 2.1.0 "
+                        "or later (see File > Target Firmware)").arg(where));
+                else
+                    for (const CommsChannelRow &row : section.udsRequestRows) {
+                        ExtractionFields fields;
+                        QString reason;
+                        if (!computeExtraction(row, section.alignment, int(section.udsRequest.size()),
+                                               &fields, &reason)) {
+                            r.errors.append(QStringLiteral("%1 · %2: %3")
+                                                .arg(where, row.channelName, reason));
+                            continue;
+                        }
+                        const int sourceIdx = signalFor(row.channelName);
+                        if (r.tables.signalConfigs.size() >= maxSignals || sourceIdx >= maxSignals) {
+                            r.errors.append(QStringLiteral("%1: device signal table is full (%2)")
+                                                .arg(where).arg(maxSignals));
+                            continue;
+                        }
+                        const Channel ch = catalog.findByName(row.channelName);
+                        CanSignalConfig sig{};
+                        sigSetHeader(sig, quint16(udsRequestIdx), fields.byteOrder, 1, wide);
+                        sigSetTxWrap(sig, !row.clampToRange);
+                        sigSetBits(sig, fields.startBit, fields.bitLength, fields.valueType, 0, 0);
+                        // raw = (physical + offset) / factor, as every transmit row.
+                        sig.factor = float(row.dbcFactor);
+                        sig.offset = float(row.dbcOffset);
+                        sig.min_val = float(ch.isValid() ? ch.minValue : -1e9);
+                        sig.max_val = float(ch.isValid() ? ch.maxValue : 1e9);
+                        sig.default_value = float(row.defaultValue);
+                        sig.tx_source = quint16(sourceIdx + 1);
+                        keepMuxHigh(r.tables, int(r.tables.signalConfigs.size()), 0, 0);
+                        fillLabel(sig, row.channelName, r.tables.signalLabels,
+                                  int(r.tables.signalConfigs.size()), sigLabelBudget);
+                        fillUnit(r.tables.unitLabels, int(r.tables.signalConfigs.size()), ch);
+                        r.tables.signalConfigs.append(sig);
+                    }
             }
 
             CanMessageConfig msg{};
@@ -1307,11 +1647,44 @@ MappingResult mapToDevice(const Configuration &config)
                                 : 0;
             const int msgIdx = r.tables.messages.size();
             messageIndexByBusName.insert(messageRefKey(busIdx + 1, section.name), msgIdx);
+            r.messageToSection.insert(msgIdx, section.name.trimmed());
             r.tables.messages.append(msg);
 
             // The UDS record, now that both messages have their indices.
             if (section.isUds())
                 r.tables.uds.append(udsRecordFor(udsRequestIdx, msgIdx));
+
+            // A RECEIVED IDENTIFIER'S MASK (store v26, firmware 2.1.0): a
+            // message options record says the message takes every identifier
+            // that matches its own where the mask has a 1, and where the
+            // identifier's other bits go — right behind the message, as the
+            // transmit branch's.
+            if (section.hasMessageOptions()) {
+                if (!cap.rxIdMask()) {
+                    r.errors.append(QStringLiteral(
+                        "%1: receiving a range of identifiers under a mask needs a CAN Triple 2.0 "
+                        "with firmware 2.1.0 or later (see File > Target Firmware)").arg(where));
+                } else if (r.tables.msgOptions.size() >= maxOptions) {
+                    r.errors.append(QStringLiteral("%1: device message options table is full (%2)")
+                                        .arg(where).arg(maxOptions));
+                } else {
+                    MessageOptionConfig o{};
+                    o.msg_idx = quint16(msgIdx);
+                    o.flags = MSGOPT_ACTIVE | MSGOPT_ID_MASK;
+                    o.source = 0xFFFF;
+                    o.id_mask = section.rxIdMask & 0x1FFFFFFFu;
+                    o.dest_signal_idx = SIG_MSG_NONE;
+                    if (!section.rxIdChannel.isEmpty()) {
+                        const int dest = signalFor(section.rxIdChannel);
+                        if (dest >= maxSignals)
+                            r.errors.append(QStringLiteral("%1: device signal table is full (%2)")
+                                                .arg(where).arg(maxSignals));
+                        else
+                            o.dest_signal_idx = quint16(dest);
+                    }
+                    r.tables.msgOptions.append(o);
+                }
+            }
 
             // Emit one receive signal, optionally mux-gated (compound). muxMask
             // == 0 means always active; otherwise the firmware extracts the
@@ -1442,10 +1815,13 @@ MappingResult mapToDevice(const Configuration &config)
     for (const IntegratorRow &g : config.integratorRows)
         if (g.active && !g.outputChannel.isEmpty())
             signalFor(g.outputChannel);
+    for (const PidRow &p : config.pidRows)
+        if (p.active && !p.outputChannel.isEmpty())
+            signalFor(p.outputChannel);
     for (const ConstantRow &c : config.constantRows)
         if (c.active && !c.name.isEmpty())
             signalFor(c.name);
-    for (const Table2x16Row &t : config.table2x16Rows)
+    for (const LookupTable &t : config.tables)
         if (t.active && !t.outputChannel.isEmpty())
             signalFor(t.outputChannel);
     // Device channels are allocated only if the document reads them. Unlike
@@ -1454,9 +1830,6 @@ MappingResult mapToDevice(const Configuration &config)
     // anywhere, which signalFor() has already recorded by the time the rows
     // below are walked. Handled after the mapping loops, near the end of this
     // function, where the full reference set is known.
-    for (const Table8x8Row &t : config.table8x8Rows)
-        if (t.active && !t.outputChannel.isEmpty())
-            signalFor(t.outputChannel);
 
     // Math rows
     for (int i = 0; i < config.mathRows.size(); ++i) {
@@ -1467,6 +1840,25 @@ MappingResult mapToDevice(const Configuration &config)
         if (r.tables.math.size() >= maxMath) {
             r.errors.append(QStringLiteral("%1: device math table is full").arg(where));
             break;
+        }
+        // An op the target does not run (an average, MATH_OP_EMA, before a CAN
+        // Triple 2.0's 2.0.12): the unit would leave the row's output alone.
+        if (!cap.runsMathOp(m.op)) {
+            r.errors.append(m.op == MATH_OP_EMA
+                                ? QStringLiteral("%1: an exponential moving average, which this "
+                                                 "configuration's target does not run (it needs a "
+                                                 "CAN Triple 2.0 on firmware 2.0.12 or later)")
+                                      .arg(where)
+                            : (m.op >= MATH_OP_RATE && m.op <= MATH_OP_MINHOLD)
+                                ? QStringLiteral("%1: %2, which this configuration's target does "
+                                                 "not run (it needs a CAN Triple 2.0 on firmware "
+                                                 "2.1.0 or later)")
+                                      .arg(where, QString::fromLatin1(mathOpName(m.op)))
+                                : QStringLiteral("%1: operation %2, which this configuration's "
+                                                 "target does not run")
+                                      .arg(where)
+                                      .arg(m.op));
+            continue;
         }
         MathConfig mc{};
         mc.op = quint8(m.op);
@@ -1785,6 +2177,45 @@ MappingResult mapToDevice(const Configuration &config)
         msg.tx_trigger_flags |= TXTRIG_ENABLED; // beside MSGTX_NO_BRS, which shares the byte
     }
 
+    // The message options' sources (store v26), on the same terms: an On Event
+    // message's User Condition, an On Receipt message's received message. A
+    // reference that resolves to nothing is an error, never a message left to
+    // send on its period instead.
+    for (const PendingOption &po : pendingOptions) {
+        MessageOptionConfig &o = r.tables.msgOptions[po.optIdx];
+        if (po.event) {
+            const auto it = conditionIndexByOutput.constFind(po.name.toLower());
+            if (it == conditionIndexByOutput.constEnd())
+                r.errors.append(QStringLiteral(
+                    "%1: On Event transmit names '%2', which is not the output of any active "
+                    "User Condition").arg(po.where, po.name));
+            else
+                o.source = quint16(*it);
+            continue;
+        }
+        const auto it = messageIndexByBusName.constFind(messageRefKey(po.bus, po.name));
+        if (it == messageIndexByBusName.constEnd()) {
+            r.errors.append(QStringLiteral("%1: On Receipt transmit names CAN %2 '%3', which is no "
+                                           "message of this configuration")
+                                .arg(po.where)
+                                .arg(po.bus)
+                                .arg(po.name));
+            continue;
+        }
+        const CanMessageConfig &source = r.tables.messages[*it];
+        if ((source.flags & MSGFLAG_TRANSMIT) || (source.tx_trigger_flags & MSGRX_UDS_RESPONSE)) {
+            // A transmit message brings no frames, and a UDS response's are the
+            // transport's: the unit would forward nothing.
+            r.errors.append(QStringLiteral("%1: On Receipt transmit names CAN %2 '%3', which is not "
+                                           "a received message")
+                                .arg(po.where)
+                                .arg(po.bus)
+                                .arg(po.name));
+            continue;
+        }
+        o.source = quint16(*it);
+    }
+
     // Resolves a boolean-input channel to a signal index (0xFFFF when empty,
     // which the device reads as "no trigger"). A named channel always resolves:
     // the trigger READS the slot, so nothing writing it yet just means the
@@ -2065,6 +2496,77 @@ MappingResult mapToDevice(const Configuration &config)
         r.tables.integrators.append(cfg);
     }
 
+    // PID controllers (a CAN Triple 2.0 from firmware 2.1.0). Every channel but
+    // the measured one and the output may be left out: a setpoint or a gain is
+    // then its fixed value, and the feed-forward, enable, track and reset are
+    // none (SIG_MSG_NONE), which the unit reads as the documented default. One
+    // the row says is a channel and names none is an error, never a fixed 0.
+    for (int i = 0; i < config.pidRows.size(); ++i) {
+        const PidRow &p = config.pidRows[i];
+        if (!p.active)
+            continue;
+        const QString where = QStringLiteral("PID Controller %1").arg(i + 1);
+        if (!cap.pidControllers()) {
+            r.errors.append(QStringLiteral("%1: this configuration's target does not run PID "
+                                           "controllers (they need CAN Triple 2.0 firmware 2.1.0)")
+                                .arg(where));
+            continue;
+        }
+        if (r.tables.pid.size() >= maxPid) {
+            r.errors.append(QStringLiteral("%1: device PID controller table is full (%2)")
+                                .arg(where).arg(maxPid));
+            break;
+        }
+        if (p.outputChannel.isEmpty()) {
+            r.errors.append(QStringLiteral("%1: no output channel").arg(where));
+            continue;
+        }
+        if (p.measureChannel.isEmpty()) {
+            r.errors.append(QStringLiteral("%1: no measured channel").arg(where));
+            continue;
+        }
+        // A setpoint or gain from a channel, or SIG_MSG_NONE for its fixed value.
+        bool ok = true;
+        const auto fromChannel = [&](bool isChannel, const QString &name, const QString &what) {
+            if (!isChannel)
+                return SIG_MSG_NONE;
+            if (name.isEmpty()) {
+                r.errors.append(QStringLiteral("%1: no %2 channel").arg(where, what));
+                ok = false;
+                return SIG_MSG_NONE;
+            }
+            return resolveBoolInput(name, where, what);
+        };
+        PidConfig cfg{};
+        cfg.flags = quint8(PIDFLAG_ACTIVE | (p.derivativeOnError ? PIDFLAG_D_ON_ERROR : 0));
+        cfg.measure_idx = resolveBoolInput(p.measureChannel, where, QStringLiteral("measured"));
+        cfg.dest_signal_idx = quint16(signalFor(p.outputChannel));
+        cfg.setpoint_idx = fromChannel(p.setpointIsChannel, p.setpointChannel,
+                                       QStringLiteral("setpoint"));
+        cfg.kp_idx = fromChannel(p.kpIsChannel, p.kpChannel, QStringLiteral("Kp"));
+        cfg.ki_idx = fromChannel(p.kiIsChannel, p.kiChannel, QStringLiteral("Ki"));
+        cfg.kd_idx = fromChannel(p.kdIsChannel, p.kdChannel, QStringLiteral("Kd"));
+        if (!ok)
+            continue;
+        cfg.ff_idx = resolveBoolInput(p.feedForwardChannel, where, QStringLiteral("feed-forward"));
+        cfg.enable_idx = resolveBoolInput(p.enableChannel, where, QStringLiteral("enable"));
+        cfg.track_idx = resolveBoolInput(p.trackChannel, where, QStringLiteral("track"));
+        cfg.reset_idx = resolveBoolInput(p.resetChannel, where, QStringLiteral("reset"));
+        cfg.setpoint = float(p.setpointValue);
+        cfg.kp = float(p.kp);
+        cfg.ki = float(p.ki);
+        cfg.kd = float(p.kd);
+        cfg.out_min = float(p.outMin);
+        cfg.out_max = float(p.outMax);
+        cfg.i_min = float(p.iMin);
+        cfg.i_max = float(p.iMax);
+        cfg.d_filter_s = float(p.derivativeFilter);
+        cfg.deadband = float(p.deadband);
+        if (cfg.measure_idx == SIG_MSG_NONE || cfg.dest_signal_idx >= maxSignals)
+            continue; // the signal table is full, said above
+        r.tables.pid.append(cfg);
+    }
+
     // Constant rows. Each writes a fixed value into its generated channel slot;
     // it also describes that slot (data type / decimals / range) so Get can
     // reconstruct the constant's channel definition.
@@ -2160,66 +2662,136 @@ MappingResult mapToDevice(const Configuration &config)
         return true;
     };
 
-    for (int i = 0; i < config.table2x16Rows.size(); ++i) {
-        const Table2x16Row &t = config.table2x16Rows[i];
+    // Lookup tables (Calculations > Tables). A unit that keeps tables of any
+    // shape (a CAN Triple 2.0 from firmware 2.0.12) takes each as a Def and its
+    // chunks, every number in its own type (lookup_table.h, packTable). Any
+    // other runs a 1-axis table of up to 16 sites as a 2x16 and a 2-axis one of
+    // up to 8 x 8 as an 8x8, in floats, and no 3-axis table; a larger one, or a
+    // 3-axis one, is refused here, as Check Channels refuses it. The engine
+    // runs the 2x16 tables before the 8x8, whatever order the list has them in;
+    // tables of any shape run in it.
+    const bool flexibleTables = cap.flexibleTables();
+    for (int i = 0; i < config.tables.size(); ++i) {
+        const LookupTable &t = config.tables[i];
         if (!t.active)
             continue;
-        const QString where = QStringLiteral("Table 2x16 %1").arg(i + 1);
-        if (r.tables.tables2x16Def.size() >= maxTables2x16) {
-            r.errors.append(QStringLiteral("%1: device 2x16 table is full (%2)")
-                                .arg(where).arg(maxTables2x16));
-            break;
-        }
-        const int n = qBound(0, int(t.xSites.size()), TABLE_2X16_SITES);
-        if (n < 1)
+        const QString where = QStringLiteral("Table %1").arg(i + 1);
+        const int nx = t.xCount(), ny = t.yCount(), nz = t.zCount();
+        if (nx < 1 || ny < 1 || nz < 1)
             continue; // empty table — nothing to send
-        quint16 xIdx = 0;
-        if (!resolveAxis(t.xChannel, where, QStringLiteral("input"), &xIdx))
-            continue;
-        const int destIdx = resolveTableOutput(t.outputChannel, t.dataType, t.decimalPlaces, where);
-        if (destIdx < 0)
-            continue;
-        // The definition and its outputs are appended together so the two
-        // tables stay index-aligned — the device pairs them by index.
-        Table2x16Def def{};
-        Table2x16Out out{};
-        def.x_signal_idx = xIdx;
-        def.dest_signal_idx = quint16(destIdx);
-        def.flags = quint8(TABLEFLAG_ACTIVE | (t.xInterp ? TABLEFLAG_X_INTERP : 0));
-        def.x_count = quint8(n);
-        for (int k = 0; k < n; ++k) {
-            def.x_sites[k] = float(t.xSites.value(k, 0.0));
-            out.outputs[k] = float(t.outputs.value(k, 0.0));
-        }
-        r.tables.tables2x16Def.append(def);
-        r.tables.tables2x16Out.append(out);
-    }
+        // The output channel's type, as the catalogue has it (Edit Custom
+        // Channel), which its slot takes.
+        const TableNumberType outType = tableValueType(config, t);
 
-    for (int i = 0; i < config.table8x8Rows.size(); ++i) {
-        const Table8x8Row &t = config.table8x8Rows[i];
-        if (!t.active)
+        if (flexibleTables) {
+            const PackedTable p = packTable(config, t);
+            if (!p.error.isEmpty()) {
+                r.errors.append(QStringLiteral("%1: %2").arg(where, p.error));
+                continue;
+            }
+            if (r.tables.tableDefs.size() >= maxTableDefs) {
+                r.errors.append(QStringLiteral("%1: device lookup table list is full (%2)")
+                                    .arg(where).arg(maxTableDefs));
+                break;
+            }
+            const int chunks = int(p.bytes.size() / TABLE_CHUNK_BYTES);
+            if (int(r.tables.tableData.size()) + chunks > maxTableChunks) {
+                r.errors.append(QStringLiteral("%1: device lookup table data is full (%2 chunks)")
+                                    .arg(where).arg(maxTableChunks));
+                break;
+            }
+            quint16 xIdx = 0, yIdx = TABLE_NO_INPUT, zIdx = TABLE_NO_INPUT;
+            if (!resolveAxis(t.x.channel, where, QStringLiteral("X"), &xIdx))
+                continue;
+            if (t.hasY() && !resolveAxis(t.y.channel, where, QStringLiteral("Y"), &yIdx))
+                continue;
+            if (t.hasZ() && !resolveAxis(t.z.channel, where, QStringLiteral("Z"), &zIdx))
+                continue;
+            const int destIdx = resolveTableOutput(t.outputChannel, outType.dataType,
+                                                   outType.decimalPlaces, where);
+            if (destIdx < 0)
+                continue;
+            // The chunks first, the Def after them: the Def names its first
+            // chunk, and ConfigTransfer writes the chunks before the Defs so a
+            // Send cut short never leaves a Def pointing past what landed.
+            TableDef def = p.def;
+            def.x_signal_idx = xIdx;
+            def.y_signal_idx = t.hasY() ? yIdx : TABLE_NO_INPUT;
+            def.z_signal_idx = t.hasZ() ? zIdx : TABLE_NO_INPUT;
+            def.dest_signal_idx = quint16(destIdx);
+            def.first_chunk = quint16(r.tables.tableData.size());
+            for (int c = 0; c < chunks; ++c) {
+                TableChunk chunk{};
+                std::memcpy(chunk.bytes, p.bytes.constData() + c * TABLE_CHUNK_BYTES,
+                            TABLE_CHUNK_BYTES);
+                r.tables.tableData.append(chunk);
+            }
+            r.tables.tableDefs.append(def);
             continue;
-        const QString where = QStringLiteral("Table 8x8 %1").arg(i + 1);
+        }
+
+        if (t.hasZ()) {
+            r.errors.append(QStringLiteral("%1: a 3-axis table, which this target does not run "
+                                           "(it needs CAN Triple 2.0 firmware 2.0.12)")
+                                .arg(where));
+            continue;
+        }
+        if (!t.hasY()) {
+            if (nx > TABLE_2X16_SITES) {
+                r.errors.append(QStringLiteral("%1: %2 X sites, but this target runs a 1-axis table "
+                                               "of at most %3 (more needs CAN Triple 2.0 "
+                                               "firmware 2.0.12)")
+                                    .arg(where).arg(nx).arg(TABLE_2X16_SITES));
+                continue;
+            }
+            if (r.tables.tables2x16Def.size() >= maxTables2x16) {
+                r.errors.append(QStringLiteral("%1: device 2x16 table is full (%2)")
+                                    .arg(where).arg(maxTables2x16));
+                break;
+            }
+            quint16 xIdx = 0;
+            if (!resolveAxis(t.x.channel, where, QStringLiteral("X"), &xIdx))
+                continue;
+            const int destIdx = resolveTableOutput(t.outputChannel, outType.dataType,
+                                                   outType.decimalPlaces, where);
+            if (destIdx < 0)
+                continue;
+            // The definition and its outputs are appended together so the two
+            // tables stay index-aligned — the device pairs them by index.
+            Table2x16Def def{};
+            Table2x16Out out{};
+            def.x_signal_idx = xIdx;
+            def.dest_signal_idx = quint16(destIdx);
+            def.flags = quint8(TABLEFLAG_ACTIVE | (t.x.interp ? TABLEFLAG_X_INTERP : 0));
+            def.x_count = quint8(nx);
+            for (int k = 0; k < nx; ++k) {
+                def.x_sites[k] = float(t.x.sites.value(k, 0.0));
+                out.outputs[k] = float(t.values.value(k, 0.0));
+            }
+            r.tables.tables2x16Def.append(def);
+            r.tables.tables2x16Out.append(out);
+            continue;
+        }
+
+        if (nx > TABLE_8X8_SITES || ny > TABLE_8X8_SITES) {
+            r.errors.append(QStringLiteral("%1: %2 x %3 sites, but this target runs a 2-axis table "
+                                           "of at most %4 x %4 (more needs CAN Triple 2.0 "
+                                           "firmware 2.0.12)")
+                                .arg(where).arg(nx).arg(ny).arg(TABLE_8X8_SITES));
+            continue;
+        }
         if (r.tables.tables8x8Def.size() >= maxTables8x8) {
             r.errors.append(QStringLiteral("%1: device 8x8 table is full (%2)")
                                 .arg(where).arg(maxTables8x8));
             break;
         }
-        // The model's grid is strided by the row's OWN X width, which is what
-        // makes the top-left placement work: a table with 3 X sites reads
-        // outputs[y*3 + x] out of the document and writes it into v[0..2] of
-        // each wire row, leaving the rest of the 8-wide row at zero.
-        const int stride = int(t.xSites.size());
-        const int nx = qBound(0, stride, TABLE_8X8_SITES);
-        const int ny = qBound(0, int(t.ySites.size()), TABLE_8X8_SITES);
-        if (nx < 1 || ny < 1)
-            continue; // empty table — nothing to send
         quint16 xIdx = 0, yIdx = 0;
-        if (!resolveAxis(t.xChannel, where, QStringLiteral("X"), &xIdx))
+        if (!resolveAxis(t.x.channel, where, QStringLiteral("X"), &xIdx))
             continue;
-        if (!resolveAxis(t.yChannel, where, QStringLiteral("Y"), &yIdx))
+        if (!resolveAxis(t.y.channel, where, QStringLiteral("Y"), &yIdx))
             continue;
-        const int destIdx = resolveTableOutput(t.outputChannel, t.dataType, t.decimalPlaces, where);
+        const int destIdx =
+            resolveTableOutput(t.outputChannel, outType.dataType, outType.decimalPlaces, where);
         if (destIdx < 0)
             continue;
         Table8x8Def def{};
@@ -2228,30 +2800,33 @@ MappingResult mapToDevice(const Configuration &config)
         def.dest_signal_idx = quint16(destIdx);
         // ACTIVE lives on the Def and nowhere else: the rows carry no flags, so
         // the single record that switches the table on is the last one sent.
-        def.flags = quint8(TABLEFLAG_ACTIVE | (t.xInterp ? TABLEFLAG_X_INTERP : 0)
-                           | (t.yInterp ? TABLEFLAG_Y_INTERP : 0));
+        def.flags = quint8(TABLEFLAG_ACTIVE | (t.x.interp ? TABLEFLAG_X_INTERP : 0)
+                           | (t.y.interp ? TABLEFLAG_Y_INTERP : 0));
         def.x_count = quint8(nx);
         def.y_count = quint8(ny);
         for (int k = 0; k < nx; ++k)
-            def.x_sites[k] = float(t.xSites.value(k, 0.0));
+            def.x_sites[k] = float(t.x.sites.value(k, 0.0));
         for (int k = 0; k < ny; ++k)
-            def.y_sites[k] = float(t.ySites.value(k, 0.0));
+            def.y_sites[k] = float(t.y.sites.value(k, 0.0));
         // ALL EIGHT rows are appended, not just the ny in use. The device
         // addresses a grid row as t*8 + y, so a table that contributed fewer
         // would slide every later table's rows out from under their Def. The
         // unused rows are zeros, which the engine never reads (y < y_count).
+        // The model's grid is strided by the table's own X width, which is
+        // what places it top-left: values[y*nx + x] into v[0..nx-1] of row y.
         r.tables.tables8x8Def.append(def);
         for (int y = 0; y < TABLE_8X8_SITES; ++y) {
             Table8x8GridRow row{};
             if (y < ny)
                 for (int x = 0; x < nx; ++x)
-                    row.v[x] = float(t.outputs.value(y * stride + x, 0.0));
+                    row.v[x] = float(t.values.value(y * nx + x, 0.0));
             r.tables.tables8x8Row.append(row);
         }
     }
 
-    // Device channels. EVERY one gets a slot, whether or not the document
-    // mentions it — deliberately, and not the way this once worked.
+    // Device channels. EVERY one gets a slot (every one the target's product
+    // publishes: see below), whether or not the document mentions it —
+    // deliberately, and not the way this once worked.
     //
     // It used to allocate only what something already referenced, on the
     // reasoning that an unread channel should cost nothing. That is true of a
@@ -2263,13 +2838,21 @@ MappingResult mapToDevice(const Configuration &config)
     // moment anyone wants them. They are a baseline, so they are allocated like
     // one.
     //
-    // The cost is bounded and paid once: DEVCH_TOTAL slots out of the channel
+    // The cost is bounded and paid once: a slot each out of the channel
     // capacity, taken at the END of the table so no document channel's index
     // moves, and
     // 6 bytes per channel per tick on the value stream — and only while a
     // monitor is actually open, since the stream is off otherwise. A
     // configuration that genuinely cannot spare them trips the capacity check
     // below, which is the honest place for that to surface.
+    //
+    // Every one the target's PRODUCT publishes, that is. The ones only a CAN
+    // Triple 2.0 publishes (the supply, vehicle sleep, Device Script Running:
+    // Channel::canTriple2Only) would cost a configuration for the original CAN
+    // Triple a slot each to read 0 forever — nine of its 1000 (Mitch,
+    // 2026-11-07). Such a configuration maps one only when it reads it: that
+    // reference keeps the slot it has, and is told it reads 0. They are the
+    // catalogue's last rows, so leaving them out moves no other slot.
     //
     // Walked by catalogue rather than by name: each device channel carries the
     // wire index it publishes into, so adding one is a catalogue row and
@@ -2282,7 +2865,20 @@ MappingResult mapToDevice(const Configuration &config)
             continue;
         // Asked before signalFor() below gives every channel a slot: a slot
         // that already exists is one the document itself allocated.
-        if (id >= DEVCH_EXT_BASE && r.channelToSignal.contains(dev.name.toLower())) {
+        const bool read = r.channelToSignal.contains(dev.name.toLower());
+        if (dev.canTriple2Only && !cap.isCanTriple2()) {
+            // Nor is it pointed at a USER channel of the same name, one a file
+            // had before the device channel existed (findByName gives the
+            // user's the name): that slot is the user's, and a unit that
+            // publishes 0 there would overwrite it.
+            if (!read || catalog.findByName(dev.name).userDefined)
+                continue;
+            r.warnings.append(QStringLiteral("'%1' reads 0 here: only a CAN Triple 2.0 publishes "
+                                             "it, and this configuration is for the original "
+                                             "CAN Triple")
+                                  .arg(dev.name));
+        }
+        if (id >= DEVCH_EXT_BASE && read) {
             r.readsExtendedDeviceChannels = true;
             r.extendedDeviceChannelsRead.append(id);
         }
@@ -2394,12 +2990,139 @@ MappingResult mapToDevice(const Configuration &config)
 
 // tableCountsOf is with the plan arithmetic, in plan_budget.cpp.
 
+// Tables mapped for a unit that keeps tables of any shape (a CAN Triple 2.0
+// from 2.0.12), for one that does not: each as the 2x16 or the 8x8 it fits, in
+// floats, after the ones already in that form, with its channels where they
+// were. One that fits neither is left out and named in `refused` (null: left
+// out quietly, as tablesForUnit does after tablesExceeding has refused it).
+static DeviceTables toFixedTables(const DeviceTables &tables, QStringList *refused)
+{
+    DeviceTables out = tables;
+    out.tableDefs.clear();
+    out.tableData.clear();
+    for (int i = 0; i < tables.tableDefs.size(); ++i) {
+        const TableDef &def = tables.tableDefs[i];
+        if (!(def.flags & TABLEFLAG_ACTIVE)
+            || int(def.first_chunk) + int(def.chunk_count) > int(tables.tableData.size()))
+            continue;
+        QByteArray block(int(def.chunk_count) * TABLE_CHUNK_BYTES, '\0');
+        for (int c = 0; c < def.chunk_count; ++c)
+            std::memcpy(block.data() + c * TABLE_CHUNK_BYTES, tables.tableData[def.first_chunk + c].bytes,
+                        TABLE_CHUNK_BYTES);
+        LookupTable t;
+        if (!unpackTable(def, block, &t))
+            continue;
+        const int nx = t.xCount(), ny = t.yCount();
+        if (t.hasZ()) {
+            if (refused)
+                refused->append(QStringLiteral("a 3-axis lookup table of %1 x %2 x %3 sites, which "
+                                               "this device's firmware does not run (it needs "
+                                               "CAN Triple 2.0 firmware 2.0.12)")
+                                    .arg(nx)
+                                    .arg(ny)
+                                    .arg(t.zCount()));
+            continue;
+        }
+        if (!t.hasY()) {
+            if (nx > TABLE_2X16_SITES) {
+                if (refused)
+                    refused->append(QStringLiteral("a 1-axis lookup table of %1 sites, which this "
+                                                   "device's firmware does not run (it runs %2; "
+                                                   "more needs CAN Triple 2.0 firmware 2.0.12)")
+                                        .arg(nx)
+                                        .arg(TABLE_2X16_SITES));
+                continue;
+            }
+            Table2x16Def d{};
+            Table2x16Out o{};
+            d.x_signal_idx = def.x_signal_idx;
+            d.dest_signal_idx = def.dest_signal_idx;
+            d.flags = quint8(TABLEFLAG_ACTIVE | (def.flags & TABLEFLAG_X_INTERP));
+            d.x_count = quint8(nx);
+            for (int k = 0; k < nx; ++k) {
+                d.x_sites[k] = float(t.x.sites[k]);
+                o.outputs[k] = float(t.values.value(k, 0.0));
+            }
+            out.tables2x16Def.append(d);
+            out.tables2x16Out.append(o);
+            continue;
+        }
+        if (nx > TABLE_8X8_SITES || ny > TABLE_8X8_SITES) {
+            if (refused)
+                refused->append(QStringLiteral("a 2-axis lookup table of %1 x %2 sites, which this "
+                                               "device's firmware does not run (it runs %3 x %3; "
+                                               "more needs CAN Triple 2.0 firmware 2.0.12)")
+                                    .arg(nx)
+                                    .arg(ny)
+                                    .arg(TABLE_8X8_SITES));
+            continue;
+        }
+        Table8x8Def d{};
+        d.x_signal_idx = def.x_signal_idx;
+        d.y_signal_idx = def.y_signal_idx;
+        d.dest_signal_idx = def.dest_signal_idx;
+        d.flags = quint8(TABLEFLAG_ACTIVE | (def.flags & (TABLEFLAG_X_INTERP | TABLEFLAG_Y_INTERP)));
+        d.x_count = quint8(nx);
+        d.y_count = quint8(ny);
+        for (int k = 0; k < nx; ++k)
+            d.x_sites[k] = float(t.x.sites[k]);
+        for (int k = 0; k < ny; ++k)
+            d.y_sites[k] = float(t.y.sites[k]);
+        out.tables8x8Def.append(d);
+        for (int y = 0; y < TABLE_8X8_SITES; ++y) {
+            Table8x8GridRow row{};
+            if (y < ny)
+                for (int x = 0; x < nx; ++x)
+                    row.v[x] = float(t.values.value(y * nx + x, 0.0));
+            out.tables8x8Row.append(row);
+        }
+    }
+    return out;
+}
+
 QStringList tablesExceeding(const DeviceTables &tables, const DeviceCapacity &device)
 {
-    // On a unit that takes a plan, the references too: its SAVE counts them.
+    // Tables of any shape to a unit that runs only the 2x16 and the 8x8: judged
+    // as the tables it would be sent (tablesForUnit), and those it cannot run
+    // named first.
+    if (!device.flexibleTables() && !tables.tableDefs.isEmpty()) {
+        QStringList refused;
+        const DeviceTables fixed = toFixedTables(tables, &refused);
+        return refused + tablesExceeding(fixed, device);
+    }
+    // On a unit that takes a plan, the references too: its SAVE counts them,
+    // and beside them the UDS buffers and the script's frame buffers.
     QStringList out = countsExceeding(tableCountsOf(tables), device,
                                       device.plansTables() ? planReferences(tables) : -1,
-                                      valueNamesFor(tables, device), notesSlotsFor(tables, device));
+                                      valueNamesFor(tables, device), notesSlotsFor(tables, device),
+                                      device.plansTables() ? planBufferBytes(tables) : 0);
+    // Maths ops past what the unit runs — an average (MATH_OP_EMA) before a CAN
+    // Triple 2.0's 2.0.12 — whose rows it would leave alone, their outputs never
+    // written: refused, as a table it cannot run is.
+    int averages = 0, memories = 0, others = 0;
+    for (const MathConfig &m : tables.math)
+        if (m.is_active && !device.runsMathOp(m.op))
+            ++(m.op == MATH_OP_EMA                                    ? averages
+               : (m.op >= MATH_OP_RATE && m.op <= MATH_OP_MINHOLD) ? memories
+                                                                    : others);
+    if (averages > 0)
+        out.append(averages == 1
+                       ? QStringLiteral("an exponential moving average, which this device's "
+                                        "firmware does not run (a CAN Triple 2.0 does from "
+                                        "firmware 2.0.12)")
+                       : QStringLiteral("%1 exponential moving averages, which this device's "
+                                        "firmware does not run (a CAN Triple 2.0 does from "
+                                        "firmware 2.0.12)")
+                             .arg(averages));
+    if (memories > 0)
+        out.append(QStringLiteral("%1 maths rows of RATE, SLEW, HOLD, MAXHOLD or MINHOLD, which "
+                                  "this device's firmware does not run (a CAN Triple 2.0 does "
+                                  "from firmware 2.1.0)")
+                       .arg(memories));
+    if (others > 0)
+        out.append(QStringLiteral("%1 maths rows of an operation this device's firmware does not "
+                                  "run")
+                       .arg(others));
     // Retained values are not a table, but a unit keeps only so many. Past its
     // limit it keeps the first and drops the rest, which then start from their
     // defaults at every power-up: refused here, not found out after a power
@@ -2458,8 +3181,12 @@ DeviceTables tablesForUnit(const DeviceTables &tables, const DeviceCapacity &dev
     // The form is ConfigTransfer's to apply (sliceFor, settleLabels); all it
     // reads of the capacity is where the names go, whether the unit keeps a
     // project (its CLEAR may then erase one), and whether it takes a plan (the
-    // Send then declares one, from these tables, right after its CLEAR).
-    DeviceTables out = tables;
+    // Send then declares one, from these tables, right after its CLEAR). And
+    // tables of any shape, to a unit that runs only the 2x16 and the 8x8, as
+    // those (tablesExceeding has refused one that fits neither).
+    DeviceTables out = (!device.flexibleTables() && !tables.tableDefs.isEmpty())
+                           ? toFixedTables(tables, nullptr)
+                           : tables;
     out.capacity.labelBytes = device.labelBytes;
     // And what it keeps beside them (phase 4, step 3b): the units and value
     // names the tables carry for every target go to a unit that keeps them.
@@ -2520,9 +3247,12 @@ DeviceTables tablesForUnit(const DeviceTables &tables, const DeviceCapacity &dev
     out.capacity.plan = device.plan;
     // The signal record's form (sliceFor): a CAN Triple 2.0 from 2.0.6 ends
     // each with its identifier's upper halves, whatever the tables were mapped
-    // against; and what the unit compares.
-    constexpr int kSelectors = CAPACITY_CAN_SELECTOR_32 | CAPACITY_CAN_SELECTOR_32_RX;
-    out.capacity.canFeatures = (out.capacity.canFeatures & ~kSelectors) | (device.canFeatures & kSelectors);
+    // against; and what the unit compares. And the bus setup's (2.1.0): the
+    // idle time goes to a unit that takes the longer CONTROL_CAN, and only to
+    // one, which every other refuses.
+    constexpr int kUnitForms =
+        CAPACITY_CAN_SELECTOR_32 | CAPACITY_CAN_SELECTOR_32_RX | CAPACITY_CAN_BUS_SLEEP;
+    out.capacity.canFeatures = (out.capacity.canFeatures & ~kUnitForms) | (device.canFeatures & kUnitForms);
     // The CRC8 records in the unit's form: one record a rule of up to
     // CRC8_MAX_ELEMENTS, or on a CAN Triple 2.0 whose records hold 8 (store
     // v22, crc8LongRules) the rule's record and its continuations. A rule moves
@@ -2676,6 +3406,22 @@ QString neutralSectionName(const BusConfig &bus, CommsProtection protection)
 
 } // namespace
 
+QVector<ControlCanPayload> busSetupsOf(const BusConfig bus[3])
+{
+    QVector<ControlCanPayload> setups;
+    for (int i = 0; i < 3; ++i) {
+        ControlCanPayload setup{};
+        setup.bus_idx = quint8(i + 1);
+        setup.mode = bus[i].enabled ? 1 : 0;
+        setup.baud_rate = busRateHz(bus[i].rateKbps);
+        setup.data_baud_rate = busRateHz(bus[i].dataRateKbps);
+        setup.termination = bus[i].termination ? 1 : 0;
+        setup.idle_ms = quint16(qBound(0, bus[i].sleepIdleMs, 65535));
+        setups.append(setup);
+    }
+    return setups;
+}
+
 // Rebuilds a document Configuration from the device tables. Comms rows come
 // back verbatim (start bit / bit length / DBC type / factor / offset map 1:1
 // onto the signal record); only unreadable bus rates are inferred.
@@ -2791,6 +3537,8 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             config.bus[i].dataRateKbps =
                 s.data_baud_rate > s.baud_rate ? busRateKbpsFromHz(s.data_baud_rate) : 0;
             config.bus[i].termination = s.termination != 0;
+            // Vehicle sleep (2.1.0); 0 from every unit whose record ends before it.
+            config.bus[i].sleepIdleMs = s.idle_ms;
         }
         if (notes) {
             // Worth saying even on success: this is what the buses are running
@@ -2881,6 +3629,10 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             continue;
         const bool active = msg.flags & MSGFLAG_ACTIVE;
         const bool transmit = msg.flags & MSGFLAG_TRANSMIT;
+        // A diagnostic request address (2.1.0) is a part of the answers that
+        // name it, not a section: the responder pass below reads it.
+        if (!transmit && (msg.tx_trigger_flags & MSGRX_DIAG_REQUEST))
+            continue;
         const int busIdx = qBound(1, int(msg.src_bus), 3) - 1;
         CommsSection s;
         s.device = transmit ? SectionDevice::TransmitMessage : SectionDevice::ReceiveMessage;
@@ -2921,6 +3673,7 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             // from an index to a channel name at the end of this function, once
             // the condition rows exist.
             s.cyclic = !(msg.tx_trigger_flags & TXTRIG_ENABLED);
+            s.scriptSent = (msg.tx_trigger_flags & MSGTX_SCRIPT_ONLY) != 0;
             s.brs = !(msg.tx_trigger_flags & MSGTX_NO_BRS); // the bit rate switch
             s.transmitPeriodMs = msg.period_ms; // authoritative — exact re-send
             s.transmitRateHz = qBound(1, msg.period_ms ? 1000 / msg.period_ms : 50, 200);
@@ -3034,6 +3787,14 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             const int decimals = qBound(0, int(sigDecimalPlaces(sig)), 8);
             return storageTypeForRange(sig.min_val, sig.max_val, decimals);
         };
+        // And the decimal places that type was inferred at, so the two agree: a
+        // u8 read back over 0..25.5 is the u8 of one decimal place it was sent
+        // as, not a u8 that cannot hold its own range. A lookup table's axis on
+        // Default needs both to come back on Default (adoptMatchingTypes). A
+        // receive signal's are 0, as its scaling is in its factor and offset.
+        const auto inferDecimals = [](const CanSignalConfig &sig) {
+            return sigValueType(sig) == 0 ? 0 : qBound(0, int(sigDecimalPlaces(sig)), 8);
+        };
         const QString nameKey = name.toLower();
         // A device channel is built into the catalogue, so reconstructing one as
         // a user channel would produce a duplicate the user can edit and delete
@@ -3063,6 +3824,7 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             ch.minValue = sig.min_val;
             ch.maxValue = sig.max_val;
             ch.dataType = inferDataType(sig);
+            ch.decimalPlaces = inferDecimals(sig);
             ch.userDefined = true;
             // Its unit, from a unit that keeps it beside the name (phase 4,
             // step 3b), with the quantity the catalogue lists it under.
@@ -3073,8 +3835,10 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             channelIndexByName.insert(nameKey, userChannels.size() - 1);
         } else if (channelIndexByName.contains(nameKey)) {
             Channel &existing = userChannels[channelIndexByName.value(nameKey)];
-            if (existing.dataType.isEmpty())
+            if (existing.dataType.isEmpty()) {
                 existing.dataType = inferDataType(sig);
+                existing.decimalPlaces = inferDecimals(sig);
+            }
             if (existing.unit.isEmpty() && !tables.unitLabels.value(i).isEmpty()) {
                 existing.unit = QString::fromUtf8(tables.unitLabels.value(i));
                 existing.quantity = ChannelCatalog::quantityOfUnit(existing.unit);
@@ -3242,6 +4006,46 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
                               .arg(types.size()));
         for (int e = 0; e < types.size(); ++e)
             s.crcElements.append(crc8Decode(types[e], values[e]));
+        // The checksum rule (store v26): its six bytes from a unit that has
+        // them, the CRC-8 at byte_location from every other.
+        s.crcAlgorithm = CHKALGO_CRC;
+        s.crcWidth = 8;
+        s.crcBitOffset = 0;
+        s.crcNegate = s.crcNibbles = false;
+        s.crcDataIds.clear();
+        if (tables.capacity.crc8Algorithms()) {
+            s.crcAlgorithm = qMin(int(chkAlgo(cc.algo_width)), int(CHKALGO_XOR));
+            const int w = chkWidth(cc.algo_width);
+            s.crcWidth = s.crcAlgorithm == CHKALGO_CRC ? (w > 8 ? 16 : 8) : qBound(4, w, 16);
+            s.crcPolynomial = cc.polynomial | (int(cc.poly_hi) << 8);
+            s.crcInitValue = cc.init_value | (int(cc.init_hi) << 8);
+            s.crcFinalXor = cc.final_xor | (int(cc.xor_hi) << 8);
+            // The firmware's own reading of where it goes (crc8_rule_start_bit):
+            // start_bit where its byte is byte_location, the byte otherwise.
+            if ((cc.start_bit >> 3) == cc.byte_location)
+                s.crcBitOffset = cc.start_bit & 7;
+            s.crcNegate = (cc.flags & CHKFLAG_NEGATE) != 0;
+            s.crcNibbles = (cc.flags & CHKFLAG_NIBBLES) != 0;
+            if (s.allRows().isEmpty())
+                s.alignment = (cc.flags & CHKFLAG_MOTOROLA) ? SectionAlignment::Normal
+                                                             : SectionAlignment::WordSwap;
+            // The Data ID list, the rule's last record.
+            if (cc.flags & CHKFLAG_DATAID) {
+                const int at = ri + crc8RecordsFor(int(types.size()), tables.capacity, true) - 1;
+                const Crc8Config *ids = at < tables.crc8.size() ? &tables.crc8[at] : nullptr;
+                if (ids && ids->flags == (CRC8FLAG_CONTINUATION | CHKFLAG_DATAID)
+                    && ids->msg_idx == cc.msg_idx) {
+                    for (int k = 0; k < CRC8_DATAID_COUNT; ++k)
+                        s.crcDataIds.append(k < CRC8_V2_RECORD_ELEMENTS
+                                                ? ids->elem_type[k]
+                                                : ids->elem_value[k - CRC8_V2_RECORD_ELEMENTS]);
+                } else if (notes) {
+                    notes->append(QStringLiteral("%1: its CRC8 rule's Data ID list is missing — "
+                                                 "read without one")
+                                      .arg(s.name));
+                }
+            }
+        }
         // SIG_MSG_NONE means "stamp only, publish nowhere". The mapper refuses
         // to WRITE that (an empty CRC channel is a mapping error), but the
         // firmware accepts it, so a foreign table can hold it — read it back as
@@ -3262,8 +4066,8 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
     {
         QList<QPair<int, int>> drop; // (bus, row) of the response sections folded in
         for (const UdsConfig &uc : tables.uds) {
-            if (!(uc.flags & UDSFLAG_ACTIVE) || !msgSection.contains(uc.request_msg)
-                || uc.request_msg >= tables.messages.size())
+            if (!(uc.flags & UDSFLAG_ACTIVE) || (uc.flags & UDSFLAG_RESPONDER)
+                || !msgSection.contains(uc.request_msg) || uc.request_msg >= tables.messages.size())
                 continue;
             const int busIdx = qBound(1, int(tables.messages[uc.request_msg].src_bus), 3) - 1;
             CommsSection &s = config.bus[busIdx].sections[msgSection.value(uc.request_msg)];
@@ -3282,6 +4086,9 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
                                      ? QString()
                                      : signalNames.value(uc.status_signal_idx);
             s.udsAwaitResponse = uc.response_msg != SIG_MSG_NONE && !(uc.flags & UDSFLAG_NO_RESPONSE);
+            // The rows rebuilt on the request message are its channels over the
+            // request's bytes (2.1.0); the response's take `rows` below.
+            s.udsRequestRows = s.rows;
             s.rows.clear();
             s.compound = false;
             s.identifiers.clear();
@@ -3323,6 +4130,37 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
                     --it.value();
             }
         }
+    }
+
+    // Diagnostic answers (store v26, firmware 2.1.0): each ACTIVE responder
+    // record makes the section rebuilt for its answer message an On Request
+    // one — the request it answers, its addresses (the request messages, which
+    // are no sections of their own), the fixed bytes, the padding and the
+    // counting channel's name.
+    for (const UdsConfig &uc : tables.uds) {
+        if ((uc.flags & (UDSFLAG_ACTIVE | UDSFLAG_RESPONDER)) != (UDSFLAG_ACTIVE | UDSFLAG_RESPONDER)
+            || uc.response_msg >= tables.messages.size() || !msgSection.contains(uc.response_msg))
+            continue;
+        const int busIdx = qBound(1, int(tables.messages[uc.response_msg].src_bus), 3) - 1;
+        CommsSection &s = config.bus[busIdx].sections[msgSection.value(uc.response_msg)];
+        if (!s.isTransmit())
+            continue; // a foreign table's inconsistency: left as it was read
+        s.txMode = CommsSection::TxMode::OnRequest;
+        s.cyclic = true;
+        s.transmitCondition.clear();
+        const int rlen = qBound(0, int(uc.request_len), DIAG_REQUEST_MAX);
+        const int fixed = qBound(0, int(uc.reserved), UDS_REQUEST_MAX - rlen);
+        s.diagRequest = QByteArray(reinterpret_cast<const char *>(uc.request), rlen);
+        s.diagFixed = QByteArray(reinterpret_cast<const char *>(uc.request) + rlen, fixed);
+        if (uc.request_msg < tables.messages.size())
+            s.diagRequestAddress = tables.messages[uc.request_msg].can_id;
+        s.diagFunctional = uc.functional_msg < tables.messages.size();
+        if (s.diagFunctional)
+            s.diagFunctionalAddress = tables.messages[uc.functional_msg].can_id;
+        s.diagPadByte = (uc.flags & UDSFLAG_PAD) ? int(uc.pad_byte) : -1;
+        s.diagCountChannel = uc.status_signal_idx == SIG_MSG_NONE
+                                 ? QString()
+                                 : signalNames.value(uc.status_signal_idx);
     }
 
     for (const MathConfig &mc : tables.math) {
@@ -3449,6 +4287,91 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
         s.transmitCondition = outputChannel;
     }
 
+    // MESSAGE OPTIONS (store v26), the other direction: each ACTIVE record onto
+    // the section rebuilt for its message — how a transmit message is sent, its
+    // alive counter, a receive message's identifier mask — with its sources
+    // named as the document names them: an On Event message's condition by its
+    // output channel, an On Receipt message's received message by bus and name.
+    // A source that names nothing this Get rebuilt leaves the message Cyclic,
+    // as an unnamed trigger does, and says so.
+    for (const MessageOptionConfig &o : tables.msgOptions) {
+        if (!(o.flags & MSGOPT_ACTIVE) || o.msg_idx >= tables.messages.size()
+            || !msgSection.contains(int(o.msg_idx)))
+            continue;
+        const CanMessageConfig &msg = tables.messages[o.msg_idx];
+        const int busIdx = int(msg.src_bus) - 1;
+        if (busIdx < 0 || busIdx > 2)
+            continue;
+        CommsSection &s = config.bus[busIdx].sections[msgSection.value(int(o.msg_idx))];
+        const QString dest = o.dest_signal_idx == SIG_MSG_NONE ? QString()
+                                                               : signalNames.value(o.dest_signal_idx);
+        if (s.isReceive()) {
+            if (o.flags & MSGOPT_ID_MASK) {
+                s.rxMasked = true;
+                s.rxIdMask = o.id_mask & 0x1FFFFFFFu;
+                s.rxIdChannel = dest;
+            }
+            continue;
+        }
+        if (!s.isTransmit())
+            continue;
+        if (o.flags & MSGOPT_COUNTER) {
+            s.counterEnabled = true;
+            s.counterStartBit = o.counter_start;
+            s.counterBits = o.counter_bits == 0 ? 8 : qMin(int(o.counter_bits), MSGOPT_COUNTER_BITS_MAX);
+            s.counterMin = o.counter_min;
+            s.counterMax = o.counter_max;
+            s.counterStep = o.counter_step == 0 ? 1 : o.counter_step;
+            s.counterChannel = dest;
+            // A message whose only field is its counter says its byte order
+            // with the counter's.
+            if (s.allRows().isEmpty())
+                s.alignment = (o.flags & MSGOPT_COUNTER_MOTOROLA) ? SectionAlignment::Normal
+                                                                  : SectionAlignment::WordSwap;
+        }
+        s.txGapMs = o.gap_ms;
+        s.txRepeats = qMax(1, int(o.repeats));
+        switch (o.tx_mode) {
+        case TXMODE_ON_CHANGE:
+            s.txMode = CommsSection::TxMode::OnChange;
+            s.txHeartbeat = msg.period_ms != 0;
+            if (msg.period_ms == 0)
+                s.transmitPeriodMs = 0; // no heartbeat: the rate field keeps its default
+            break;
+        case TXMODE_ON_EVENT: {
+            const QString cond = conditionOutputByIndex.value(int(o.source));
+            if (cond.isEmpty()) {
+                if (notes)
+                    notes->append(QStringLiteral("%1: sent on an event of a User Condition this Get "
+                                                 "could not name — read as Cyclic")
+                                      .arg(s.name));
+                break;
+            }
+            s.txMode = CommsSection::TxMode::OnEvent;
+            s.transmitCondition = cond;
+            break;
+        }
+        case TXMODE_ON_RECEIPT: {
+            const int src = int(o.source);
+            const int srcBus = src < tables.messages.size() ? int(tables.messages[src].src_bus) - 1 : -1;
+            if (!msgSection.contains(src) || srcBus < 0 || srcBus > 2) {
+                if (notes)
+                    notes->append(QStringLiteral("%1: forwarded on receipt of a message this Get "
+                                                 "could not name — read as Cyclic")
+                                      .arg(s.name));
+                break;
+            }
+            s.txMode = CommsSection::TxMode::OnReceipt;
+            s.txSourceBus = srcBus + 1;
+            s.txSourceMessage = config.bus[srcBus].sections[msgSection.value(src)].name;
+            s.txKeepLength = (o.flags & MSGOPT_KEEP_LENGTH) != 0;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
     auto boolName = [&](quint16 idx) {
         return (idx == SIG_MSG_NONE) ? QString() : signalNames.value(idx);
     };
@@ -3568,6 +4491,40 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
         config.integratorRows.append(g);
     }
 
+    // PID controllers (2.1.0): a setpoint or gain with a channel came from one,
+    // and its fixed value rides along either way.
+    for (const PidConfig &cfg : tables.pid) {
+        if (!(cfg.flags & PIDFLAG_ACTIVE))
+            continue;
+        PidRow p;
+        p.outputChannel = signalNames.value(cfg.dest_signal_idx);
+        p.measureChannel = boolName(cfg.measure_idx);
+        p.setpointChannel = boolName(cfg.setpoint_idx);
+        p.setpointIsChannel = !p.setpointChannel.isEmpty();
+        p.setpointValue = cfg.setpoint;
+        p.kpChannel = boolName(cfg.kp_idx);
+        p.kpIsChannel = !p.kpChannel.isEmpty();
+        p.kp = cfg.kp;
+        p.kiChannel = boolName(cfg.ki_idx);
+        p.kiIsChannel = !p.kiChannel.isEmpty();
+        p.ki = cfg.ki;
+        p.kdChannel = boolName(cfg.kd_idx);
+        p.kdIsChannel = !p.kdChannel.isEmpty();
+        p.kd = cfg.kd;
+        p.feedForwardChannel = boolName(cfg.ff_idx);
+        p.enableChannel = boolName(cfg.enable_idx);
+        p.trackChannel = boolName(cfg.track_idx);
+        p.resetChannel = boolName(cfg.reset_idx);
+        p.outMin = cfg.out_min;
+        p.outMax = cfg.out_max;
+        p.iMin = cfg.i_min;
+        p.iMax = cfg.i_max;
+        p.derivativeFilter = cfg.d_filter_s;
+        p.derivativeOnError = (cfg.flags & PIDFLAG_D_ON_ERROR) != 0;
+        p.deadband = cfg.deadband;
+        config.pidRows.append(p);
+    }
+
     for (const ConstantConfig &cc : tables.constants) {
         if (!cc.is_active)
             continue;
@@ -3592,6 +4549,12 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             *decimals = qBound(0, int(sigDecimalPlaces(sig)), 8);
         }
     };
+    // An older unit's 2x16 and 8x8 come back as the one kind of table, their
+    // axes floats until adoptChannelTypes (after the catalogue is in, below)
+    // puts each on Default whose sites fit its channel. A unit that keeps
+    // tables of any shape runs the 2x16 and 8x8 too, so a configuration sent
+    // before it did comes back the same way.
+    const int firstFixed = int(config.tables.size());
     // A 2x16 table is only reconstructed where BOTH records are present — the
     // device likewise ignores an index missing from either table.
     const int tables2x16 = qMin(tables.tables2x16Def.size(), tables.tables2x16Out.size());
@@ -3610,7 +4573,7 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             t.xSites.append(def.x_sites[k]);
             t.outputs.append(out.outputs[k]);
         }
-        config.table2x16Rows.append(t);
+        config.tables.append(LookupTable::fromTable2x16(t));
     }
     // An 8x8 table is only reconstructed where its Def AND all eight of its rows
     // came back — the device likewise refuses to evaluate table t until it holds
@@ -3644,7 +4607,34 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             for (int x = 0; x < nx; ++x)
                 t.outputs.append(row.v[x]);
         }
-        config.table8x8Rows.append(t);
+        config.tables.append(LookupTable::fromTable8x8(t));
+    }
+    const int firstTyped = int(config.tables.size());
+    // Tables of any shape (a CAN Triple 2.0 from 2.0.12): a table is rebuilt
+    // where its Def is active and its chunks all came back — the device's own
+    // guard — with every axis in the type it was kept in, and adoptMatchingTypes
+    // (below) putting one on Default that is exactly its channel's.
+    for (const TableDef &def : tables.tableDefs) {
+        if (!(def.flags & TABLEFLAG_ACTIVE)
+            || int(def.first_chunk) + int(def.chunk_count) > int(tables.tableData.size()))
+            continue;
+        QByteArray block(int(def.chunk_count) * TABLE_CHUNK_BYTES, '\0');
+        for (int c = 0; c < def.chunk_count; ++c)
+            std::memcpy(block.data() + c * TABLE_CHUNK_BYTES, tables.tableData[def.first_chunk + c].bytes,
+                        TABLE_CHUNK_BYTES);
+        LookupTable t;
+        if (!unpackTable(def, block, &t))
+            continue;
+        t.outputChannel = signalNames.value(def.dest_signal_idx);
+        t.x.channel = signalNames.value(def.x_signal_idx);
+        if (t.hasY())
+            t.y.channel = signalNames.value(def.y_signal_idx);
+        if (t.hasZ())
+            t.z.channel = signalNames.value(def.z_signal_idx);
+        // The output's type is its channel's (the values may have gone as
+        // floats, unpackTable's type); a slot that says nothing leaves theirs.
+        typeFromSlot(def.dest_signal_idx, &t.dataType, &t.decimalPlaces);
+        config.tables.append(t);
     }
 
     // v11: message relays reconstruct as MessageRelay sections on their src bus.
@@ -3861,6 +4851,11 @@ void mapFromDevice(const DeviceTables &tables, Configuration &config, QStringLis
             userChannels[*at].enumLabels.insert(int(value), name);
     }
     config.catalog().setUserChannels(userChannels);
+    // The tables' axes against their channels, now that the channels are in:
+    // the older forms' floats on Default where their sites fit, the typed
+    // form's on Default where the type is exactly the channel's.
+    adoptChannelTypes(config, firstFixed, firstTyped);
+    adoptMatchingTypes(config, firstTyped);
     // CONFIG NOTES, from a unit that keeps them: the notes as a Send wrote them.
     // From one that keeps none they stay empty, as every Get's did.
     if (!tables.noteLabels.isEmpty())

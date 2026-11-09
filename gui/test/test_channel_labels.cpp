@@ -29,13 +29,17 @@
 #include <QTimer>
 #include <QComboBox>
 #include <QGroupBox>
+#include <QJsonObject>
+#include <QSpinBox>
 #include <QLabel>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <functional>
 #include <QTreeWidget>
 
 #include <cstdio>
 
+#include "../src/protocol/capacity.h"
 #include "../src/protocol/wire_structs.h"
 #include "../src/model/channel.h"
 #include "../src/model/channel_catalog.h"
@@ -46,6 +50,7 @@
 #include "../src/ui/counters_dialog.h"
 #include "../src/ui/integrators_dialog.h"
 #include "../src/ui/math_dialog.h"
+#include "../src/ui/pid_controllers_dialog.h"
 #include "../src/ui/tables_dialog.h"
 #include "../src/ui/timers_dialog.h"
 
@@ -173,6 +178,10 @@ void installModalCloser()
         }
         if (g_modalInspect)
             g_modalInspect(dlg);
+        // An inspection may hand the dialog to a step of its own (a button that
+        // opens a dialog over it): it suspends the closer, and this round stops.
+        if (g_suspendModalCloser)
+            return;
         if (auto *box = dlg->findChild<QDialogButtonBox *>()) {
             if (QPushButton *ok = box->button(QDialogButtonBox::Ok)) {
                 ok->click();
@@ -294,6 +303,82 @@ void testIntegratorsKeepBareNames()
         return;
     CHECK(config.integratorRows[0].inputChannel == QString::fromUtf8(kChan));
     CHECK(config.integratorRows[0].outputChannel == QStringLiteral("Engine RPM"));
+}
+
+// Tables > Invert…: the selected table read the other way round joins the
+// list, named for what it reads back, its axis the table's output by its bare
+// name, and OK makes its output a channel.
+void testInvertAddsATable()
+{
+    Configuration config;
+    config.clear();
+    seedChannels(config);
+    LookupTable t;
+    t.axes = 1;
+    t.outputChannel = QStringLiteral("Fan Duty");
+    t.x.channel = QString::fromUtf8(kChan);
+    t.x.sites = {60, 90, 110};
+    t.values = {0, 40, 100};
+    config.tables.append(t);
+
+    TablesDialog d(&config);
+    auto *tree = d.findChild<QTreeWidget *>();
+    auto *invert = d.findChild<QPushButton *>(QStringLiteral("invert"));
+    CHECK(tree && invert);
+    if (!tree || !invert)
+        return;
+    tree->setCurrentItem(tree->topLevelItem(0));
+    CHECK(invert->isEnabled());
+    invert->click(); // the closer OKs the Invert Table dialog's suggestion
+    QApplication::processEvents();
+    CHECK(tree->topLevelItemCount() == 2);
+    QPushButton *ok = d.findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+    ok->click();
+    CHECK(config.tables.size() == 2);
+    if (config.tables.size() != 2)
+        return;
+    const LookupTable &back = config.tables[1];
+    CHECK(back.outputChannel == QStringLiteral("Coolant Temp from Fan Duty"));
+    CHECK(back.x.channel == QStringLiteral("Fan Duty"));
+    CHECK(back.x.sites == (QList<double>{0, 40, 100}) && back.values == (QList<double>{60, 90, 110}));
+    CHECK(config.catalog().findByName(QStringLiteral("Coolant Temp from Fan Duty")).isValid());
+}
+
+// The PID controller's editor: every channel it shows with its unit comes back
+// as the bare name, the setpoint's and the gains' too.
+void testPidControllersKeepBareNames()
+{
+    Configuration config;
+    config.clear();
+    seedChannels(config);
+    PidRow row;
+    row.outputChannel = QStringLiteral("Engine RPM");
+    row.measureChannel = QString::fromUtf8(kChan);
+    row.setpointIsChannel = true;
+    row.setpointChannel = QString::fromUtf8(kChan);
+    row.kpIsChannel = true;
+    row.kpChannel = QString::fromUtf8(kChan);
+    row.feedForwardChannel = QString::fromUtf8(kChan);
+    row.kp = 0.75;
+    row.ki = 0.125;
+    config.pidRows.append(row);
+    const QJsonObject before = row.toJson();
+
+    PidControllersDialog d(&config);
+    if (!openFirstRowAndAccept(d)) {
+        std::printf("FAIL  PID controllers: could not drive the dialog\n");
+        ++fails;
+        return;
+    }
+    CHECK(config.pidRows.size() == 1);
+    if (config.pidRows.isEmpty())
+        return;
+    CHECK(config.pidRows[0].measureChannel == QString::fromUtf8(kChan));
+    CHECK(config.pidRows[0].setpointChannel == QString::fromUtf8(kChan));
+    CHECK(config.pidRows[0].kpChannel == QString::fromUtf8(kChan));
+    CHECK(config.pidRows[0].feedForwardChannel == QString::fromUtf8(kChan));
+    // Opened and accepted unchanged: the row is the row.
+    CHECK(config.pidRows[0].toJson() == before);
 }
 
 void testTimersKeepBareNames()
@@ -477,21 +562,32 @@ void testOutputChannelSitsBelowTheInputs()
         CHECK(p.output > p.reference); // past the LAST of the other groups
     }
 
-    // --- Tables: below the sites grid ---------------------------------------
+    // --- Tables: below the axes ---------------------------------------------
     // The one of the four whose group used to add ITSELF to whatever layout it
-    // was handed, which pinned it to wherever in construction the call sat.
+    // was handed, which pinned it to wherever in construction the call sat. Now
+    // on the Inputs and Output tab, under the last axis on show.
     {
         Probe p;
         Configuration config;
         config.clear();
         seedChannels(config);
-        Table2x16Row row;
+        // A whole table: the editor will not take one without an X input.
+        LookupTable row;
         row.outputChannel = QStringLiteral("Fan Duty");
-        config.table2x16Rows.append(row);
+        row.x.channel = QString::fromUtf8(kChan);
+        row.x.sites = {80, 90, 100};
+        row.values = {0, 50, 100};
+        config.tables.append(row);
 
         g_modalInspect = [&](QDialog *dlg) {
             p.output = yOfGroup(dlg, QStringLiteral("Output Channel"));
-            p.reference = yOfGroup(dlg, QStringLiteral("Sites and Output Values"));
+            for (QGroupBox *g : dlg->findChildren<QGroupBox *>()) {
+                const QString t = g->title();
+                if (g->isVisible()
+                    && (t.startsWith(QStringLiteral("X Axis")) || t.startsWith(QStringLiteral("Y Axis"))
+                        || t.startsWith(QStringLiteral("Z Axis"))))
+                    p.reference = qMax(p.reference, g->mapTo(dlg, QPoint(0, 0)).y());
+            }
         };
         TablesDialog d(&config);
         const bool driven = openFirstRowAndAccept(d);
@@ -500,6 +596,200 @@ void testOutputChannelSitsBelowTheInputs()
         CHECK(p.output > 0);
         CHECK(p.reference > 0);
         CHECK(p.output > p.reference);
+    }
+}
+
+// A 3-axis table keeps a grid for each Z element, and the editor shows one at
+// a time: a value typed into Z element 3's grid must still be there after
+// another element is picked, each element's grid must show its own values,
+// and a Z site re-sorted must carry its whole grid with it — down to what OK
+// hands the document. The sites are typed on the Inputs and Output tab, each
+// axis's in a row of its own, and the Table tab's grid takes them as its
+// headers: only the values are cells there.
+void testThreeAxisTableKeepsEachGrid()
+{
+    Configuration config;
+    config.clear();
+    seedChannels(config);
+    DeviceCapacity anyShape = DeviceCapacity::builtIn(); // a 2.0.12: tables of any shape
+    anyShape.tables.resize(DEVICE_TABLE_COUNT);
+    anyShape.tables[int(DeviceTable::TableDefs)] = TableCapacity{16, int(sizeof(TableDef))};
+    anyShape.tables[int(DeviceTable::TableData)] = TableCapacity{256, int(sizeof(TableChunk))};
+    anyShape.reported = true;
+    config.setCapacity(anyShape);
+    LookupTable t;
+    t.axes = 3;
+    t.outputChannel = QStringLiteral("Boost");
+    t.x.channel = QString::fromUtf8(kChan);
+    t.y.channel = QStringLiteral("Engine RPM");
+    t.z.channel = QStringLiteral("Fan Request");
+    t.x.sites = {10, 20};
+    t.y.sites = {100, 200};
+    t.z.sites = {1, 2, 3};
+    // Value (i, j, k) = 100k + 10j + i: every cell says where it belongs.
+    for (int k = 0; k < 3; ++k)
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 2; ++i)
+                t.values << 100 * k + 10 * j + i;
+    config.tables.append(t);
+
+    bool driven = false, tabbed = false, headed = false, showed3 = false, kept = false;
+    bool followed = false;
+    g_modalInspect = [&](QDialog *dlg) {
+        if (driven || dlg->windowTitle() != QStringLiteral("Lookup Table"))
+            return;
+        driven = true;
+        auto *tabs = dlg->findChild<QTabWidget *>();
+        auto *grid = dlg->findChild<QTableWidget *>(QStringLiteral("values"));
+        auto *zSelector = dlg->findChild<QTableWidget *>(QStringLiteral("zSelector"));
+        auto *zSites = dlg->findChild<QTableWidget *>(QStringLiteral("zSites"));
+        if (!tabs || !grid || !zSelector || !zSites || zSelector->columnCount() != 3
+            || zSites->columnCount() != 3)
+            return;
+        tabbed = tabs->count() == 2 && tabs->tabText(0) == QStringLiteral("Inputs and Output")
+                 && tabs->tabText(1) == QStringLiteral("Table")
+                 && tabs->widget(0)->isAncestorOf(zSites) && tabs->widget(1)->isAncestorOf(grid)
+                 && tabs->widget(1)->isAncestorOf(zSelector);
+        // The sites are the grid's headers, not cells: X across, Y down.
+        headed = grid->rowCount() == 2 && grid->columnCount() == 2
+                 && grid->horizontalHeaderItem(1)
+                 && grid->horizontalHeaderItem(1)->text() == QStringLiteral("20")
+                 && grid->verticalHeaderItem(0)
+                 && grid->verticalHeaderItem(0)->text() == QStringLiteral("100");
+        // Row j, column i.
+        zSelector->setCurrentCell(0, 2); // Z element 3: its grid on show
+        showed3 = grid->item(0, 0) && grid->item(0, 0)->text() == QStringLiteral("200");
+        grid->item(1, 1)->setText(QStringLiteral("299")); // (1, 1) of Z element 3
+        zSelector->setCurrentCell(0, 0); // and back to Z element 1's own
+        kept = grid->item(1, 1) && grid->item(1, 1)->text() == QStringLiteral("11");
+        // Z element 1's site past the others: its grid goes last, and stays on show.
+        zSites->item(0, 0)->setText(QStringLiteral("9"));
+        followed = zSelector->item(0, 2) && zSelector->item(0, 2)->text() == QStringLiteral("9")
+                   && zSelector->item(0, 2)->font().bold() && grid->item(1, 1)
+                   && grid->item(1, 1)->text() == QStringLiteral("11");
+    };
+    TablesDialog d(&config);
+    const bool opened = openFirstRowAndAccept(d);
+    g_modalInspect = nullptr;
+    CHECK(opened && driven);
+    CHECK(tabbed);
+    CHECK(headed);
+    CHECK(showed3);
+    CHECK(kept);
+    CHECK(followed);
+    CHECK(config.tables.size() == 1);
+    if (config.tables.size() != 1)
+        return;
+    const LookupTable &got = config.tables[0];
+    CHECK(got.axes == 3);
+    CHECK(got.z.sites == QList<double>({2, 3, 9}));
+    QList<double> want;
+    for (const int k : {1, 2, 0})
+        for (int j = 0; j < 2; ++j)
+            for (int i = 0; i < 2; ++i)
+                want << ((k == 2 && j == 1 && i == 1) ? 299 : 100 * k + 10 * j + i);
+    CHECK(got.values == want);
+}
+
+// A table's values are in its output channel's own type, which Edit Channel…
+// sets in Edit Custom Channel rather than the table editor; what is set there is
+// the table's, stored with it by the Tables dialog's OK, and a Cancel of the
+// Tables dialog leaves the catalogue as it was.
+void testTableOutputTypeIsTheChannels()
+{
+    const auto run = [](Configuration &config, bool okTables, bool *sawType) {
+        config.clear();
+        seedChannels(config);
+        LookupTable row;
+        row.outputChannel = QStringLiteral("Fan Duty");
+        row.x.channel = QString::fromUtf8(kChan);
+        row.x.sites = {80, 90, 100};
+        row.values = {0, 50, 100};
+        config.tables.append(row);
+        // As an earlier OK registered it: a float.
+        Channel out;
+        out.name = row.outputChannel;
+        out.dataType = QStringLiteral("float");
+        out.decimalPlaces = 0;
+        out.minValue = -1e9;
+        out.maxValue = 1e9;
+        out.userDefined = true;
+        config.catalog().addOrUpdateUserChannel(out);
+
+        enum Stage { Start, Editing, Edited, Done };
+        Stage stage = Start;
+        g_modalInspect = [&](QDialog *dlg) {
+            if (stage == Start && dlg->windowTitle() == QStringLiteral("Lookup Table")) {
+                QPushButton *edit = button(*dlg, QStringLiteral("Edit Channel…"));
+                if (!edit)
+                    return;
+                // Pressed from the event loop, not from inside this timer's
+                // round, which Edit Custom Channel's exec() would block. It
+                // returns once the editor has taken what Edit Custom Channel
+                // said; only then is there something to look at.
+                stage = Editing;
+                g_suspendModalCloser = true;
+                QTimer::singleShot(0, edit, [edit, &stage]() {
+                    g_suspendModalCloser = false;
+                    edit->click();
+                    stage = Edited;
+                    g_suspendModalCloser = false;
+                });
+                return;
+            }
+            if (stage == Editing && dlg->windowTitle() == QStringLiteral("Edit Custom Channel")) {
+                auto *type = dlg->findChild<QComboBox *>(QStringLiteral("dataType"));
+                auto *decimals = dlg->findChild<QSpinBox *>(QStringLiteral("decimalPlaces"));
+                if (type && decimals) {
+                    type->setCurrentIndex(type->findText(QStringLiteral("u16")));
+                    decimals->setValue(1);
+                }
+                // Its OK pressed here, and the closer held off until Edit
+                // Channel… returns: between this dialog closing and its exec()
+                // returning, the closer would otherwise find the table editor
+                // and press ITS OK before the editor had taken the new type.
+                g_suspendModalCloser = true;
+                if (auto *box = dlg->findChild<QDialogButtonBox *>())
+                    box->button(QDialogButtonBox::Ok)->click();
+                return;
+            }
+            if (stage == Edited && dlg->windowTitle() == QStringLiteral("Lookup Table")) {
+                for (QLabel *l : dlg->findChildren<QLabel *>())
+                    *sawType = *sawType || l->text().contains(QStringLiteral("u16, 1 dp"));
+                stage = Done; // the closer presses the editor's OK
+            }
+        };
+        TablesDialog d(&config);
+        auto *tree = d.findChild<QTreeWidget *>();
+        QPushButton *change = button(d, QStringLiteral("Change…"));
+        if (tree && change && tree->topLevelItemCount() == 1) {
+            tree->setCurrentItem(tree->topLevelItem(0));
+            change->click();
+            QApplication::processEvents();
+            if (auto *box = d.findChild<QDialogButtonBox *>())
+                box->button(okTables ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+        }
+        g_modalInspect = nullptr;
+        return stage == Done;
+    };
+
+    {
+        Configuration config;
+        bool sawType = false;
+        CHECK(run(config, true, &sawType));
+        CHECK(sawType); // the editor said the channel's new type before OK
+        const Channel c = config.catalog().findByName(QStringLiteral("Fan Duty"));
+        CHECK(c.isValid() && c.dataType == QStringLiteral("u16") && c.decimalPlaces == 1);
+        CHECK(config.tables.size() == 1 && config.tables[0].dataType == QStringLiteral("u16")
+              && config.tables[0].decimalPlaces == 1);
+    }
+    {
+        Configuration config;
+        bool sawType = false;
+        CHECK(run(config, false, &sawType));
+        const Channel c = config.catalog().findByName(QStringLiteral("Fan Duty"));
+        CHECK(c.isValid() && c.dataType == QStringLiteral("float") && c.decimalPlaces == 0);
+        CHECK(config.tables.size() == 1 && config.tables[0].dataType == QStringLiteral("float"));
     }
 }
 
@@ -898,10 +1188,14 @@ int main(int argc, char **argv)
     testMathKeepsBareNames();
     testCountersKeepBareNames();
     testIntegratorsKeepBareNames();
+    testPidControllersKeepBareNames();
+    testInvertAddsATable();
     testTimersKeepBareNames();
     testTimerMessageConditionSurvivesTheEditor();
     testTimerOperandKindSurvivesTheEditor();
     testOutputChannelSitsBelowTheInputs();
+    testThreeAxisTableKeepsEachGrid();
+    testTableOutputTypeIsTheChannels();
     testConditionForTickDropsOffAMessageComparison();
     testConditionsKeepBareNames();
     testConditionMessagePickerOffersSections();

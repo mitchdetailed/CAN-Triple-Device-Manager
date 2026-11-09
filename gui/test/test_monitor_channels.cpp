@@ -15,7 +15,9 @@
 
 #include <QApplication>
 #include <QHeaderView>
+#include <QImage>
 #include <QLabel>
+#include <QPixmap>
 #include <QPushButton>
 #include <QSettings>
 #include <QTableWidget>
@@ -23,10 +25,13 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include "../src/model/configuration.h"
 #include "../src/model/device_mapper.h"
+#include "../src/model/plot_history.h"
 #include "../src/protocol/device_link.h"
+#include "../src/ui/live_plot_dialog.h"
 #include "../src/ui/monitor_channels_dialog.h"
 
 static int fails = 0;
@@ -224,26 +229,35 @@ void testSelectionSurvivesRebuildAndSkipsUnmappedNames()
 } // namespace
 
 // The rows follow what the connected unit publishes: a 1.x unit's grid has no
-// supply readings (it measures none), one on firmware older than 1.0.15 no Tx
-// Dropped counts either, and a CAN Triple 2.0's has both. Without a report,
-// every row.
+// supply readings (it measures none) and no vehicle sleep, one on firmware
+// older than 1.0.15 no Tx Dropped counts either, a CAN Triple 2.0's has both,
+// and from 2.1.0 the sleep readings and Device Script Running too. Without a
+// report, every row. That is of a CAN Triple 2.0 configuration; one for the
+// CAN Triple does not map the 2.0's own channels, so it has none of those rows
+// whatever the unit.
 void testRowsFollowTheUnit()
 {
     QSettings().remove(QLatin1String(kSelectionKey));
     ct::Configuration config;
     buildDocument(config);
+    ct::DeviceCapacity target2 = ct::DeviceCapacity::builtIn();
+    target2.labelBytes = 32; // a CAN Triple 2.0's names
+    target2.reported = true;
+    config.setCapacity(target2);
     ct::DeviceLink link;
     ct::MonitorChannelsDialog d(&link, &config);
     const auto has = [&d](const QString &name) { return rowOf(grid(&d), name) >= 0; };
     const QString supply = QStringLiteral("Device Supply Voltage");
     const QString txDropped = QStringLiteral("Device CAN1 Tx Dropped");
-    CHECK(has(supply) && has(txDropped));
+    const QString asleep = QStringLiteral("Device Asleep");
+    const QString running = QStringLiteral("Device Script Running");
+    CHECK(has(supply) && has(txDropped) && has(asleep) && has(running));
     const int all = grid(&d)->rowCount();
 
     d.setUnitHardware(ct::DeviceHardware::builtIn());
-    CHECK(!has(supply) && !has(txDropped));
+    CHECK(!has(supply) && !has(txDropped) && !has(asleep) && !has(running));
     CHECK(has(QStringLiteral("RPM")) && has(QStringLiteral("Device MCU VDDA")));
-    CHECK(grid(&d)->rowCount() == all - 4 - 3);
+    CHECK(grid(&d)->rowCount() == all - 4 - 3 - 5);
 
     ct::DeviceHardware v2 = ct::DeviceHardware::builtIn();
     v2.family = ct::BoardFamily::CanTriple2;
@@ -253,8 +267,166 @@ void testRowsFollowTheUnit()
     v2.fwPatch = 15;
     v2.features = ct::HW_FEAT_USB_LINK | ct::HW_FEAT_SUPPLY_SENSE;
     d.setUnitHardware(v2);
-    CHECK(has(supply) && has(txDropped));
+    CHECK(has(supply) && has(txDropped) && !has(asleep) && !has(running));
+    CHECK(grid(&d)->rowCount() == all - 5);
+
+    v2.fwMajor = 2;
+    v2.fwMinor = 1;
+    v2.fwPatch = 0;
+    d.setUnitHardware(v2);
+    CHECK(has(supply) && has(txDropped) && has(asleep)
+          && has(QStringLiteral("Device CAN3 Idle Time")) && has(running));
     CHECK(grid(&d)->rowCount() == all);
+
+    // The same document made for the CAN Triple, with that unit still there.
+    config.setCapacity(ct::DeviceCapacity::builtIn());
+    d.rebuild();
+    CHECK(!has(supply) && has(txDropped) && !has(asleep)
+          && !has(QStringLiteral("Device CAN3 Idle Time")) && !has(running));
+    CHECK(has(QStringLiteral("RPM")) && has(QStringLiteral("Device MCU VDDA")));
+    CHECK(grid(&d)->rowCount() == all - 9);
+}
+
+// ------------------------------------------------------------- the live plot
+
+// What a plot holds: readings in time order, kept to the window behind the
+// newest and to kMaxPoints, a lane's span, and the CSV Save writes.
+void testPlotHistory()
+{
+    ct::PlotHistory h;
+    h.setSeries(QStringList() << QStringLiteral("A") << QStringLiteral("B,x"));
+    h.setWindowMs(10000);
+    h.append(0, 0, 1.0);
+    h.append(0, 5000, 2.0);
+    h.append(1, 5000, 10.0);
+    h.append(0, 4000, 9.0); // before A's last: dropped, a lane is drawn in time order
+    CHECK(h.points(0).size() == 2 && h.latestMs() == 5000);
+    double lo = 0, hi = 0;
+    CHECK(h.range(0, 0, &lo, &hi) && lo == 1.0 && hi == 2.0);
+    CHECK(h.range(0, 1000, &lo, &hi) && lo == 2.0 && hi == 2.0);
+    CHECK(!h.range(1, 6000, &lo, &hi));
+
+    CHECK(h.toCsv()
+          == QStringLiteral("Time (s),A,\"B,x\"\n0.000,1,\n5.000,2,10\n"));
+
+    // 16 s: the window is 6..16 s, for the quiet lane as well.
+    h.append(0, 16000, 3.0);
+    CHECK(h.points(0).size() == 1 && h.points(0).first().value == 3.0);
+    CHECK(h.points(1).isEmpty());
+
+    ct::PlotHistory many;
+    many.setSeries(QStringList() << QStringLiteral("Fast"));
+    many.setWindowMs(10'000'000);
+    for (int i = 0; i <= ct::PlotHistory::kMaxPoints; ++i)
+        many.append(0, i, double(i));
+    CHECK(many.points(0).size() == ct::PlotHistory::kMaxPoints
+          && many.points(0).first().value == 1.0);
+
+    h.clear();
+    CHECK(h.points(0).isEmpty() && h.latestMs() == -1 && h.series().size() == 2);
+}
+
+// The lanes are drawn: a trace in the first lane's colour across the plot.
+void testPlotDraws()
+{
+    ct::PlotHistory h;
+    h.setSeries(QStringList() << QStringLiteral("RPM") << QStringLiteral("Boost"));
+    h.setWindowMs(10000);
+    for (int ms = 0; ms <= 10000; ms += 20) {
+        h.append(0, ms, 3000.0 + 1000.0 * ((ms / 1000) % 2));
+        h.append(1, ms, double(ms % 997));
+    }
+    ct::LivePlotWidget w(&h);
+    QPalette pal = w.palette();
+    pal.setColor(QPalette::Base, Qt::white);
+    pal.setColor(QPalette::Text, Qt::black);
+    w.setPalette(pal);
+    w.setLaneInfo(QStringList() << QStringLiteral("rpm") << QStringLiteral("kPa"),
+                  QList<int>() << 0 << 1);
+    w.resize(640, 320);
+    const QImage img = w.grab().toImage();
+    // CT_PLOT_PNG=<file> saves the frame, to look at it.
+    if (qEnvironmentVariableIsSet("CT_PLOT_PNG"))
+        img.save(qEnvironmentVariable("CT_PLOT_PNG"));
+    int blue = 0;
+    for (int y = 0; y < img.height() / 2; ++y)
+        for (int x = img.width() / 3; x < img.width(); ++x) {
+            const QColor c = img.pixelColor(x, y);
+            if (std::abs(c.red() - 0x1f) < 40 && std::abs(c.green() - 0x77) < 40
+                && std::abs(c.blue() - 0xb4) < 40)
+                ++blue;
+        }
+    CHECK(blue > 100);
+}
+
+// Plot… opens the plot on the grid's selection; the value stream reaches it;
+// Pause stops it recording; a channel the document does not map is said, not
+// plotted.
+void testPlotFromMonitor()
+{
+    QSettings().setValue(QLatin1String(kSelectionKey),
+                         QStringList() << QStringLiteral("RPM") << QStringLiteral("Boost"));
+    QSettings().remove(QStringLiteral("livePlot/channels"));
+    ct::Configuration config;
+    buildDocument(config);
+    ct::DeviceLink link;
+    ct::MonitorChannelsDialog d(&link, &config);
+    auto *plotButton = d.findChild<QPushButton *>(QStringLiteral("plotChannels"));
+    CHECK(plotButton != nullptr);
+    if (!plotButton)
+        return;
+    plotButton->click();
+    auto *plot = d.findChild<ct::LivePlotDialog *>();
+    CHECK(plot != nullptr);
+    if (!plot)
+        return;
+    CHECK(plot->channels() == (QStringList() << QStringLiteral("RPM") << QStringLiteral("Boost")));
+    plotButton->click(); // raised, not a second one
+    CHECK(d.findChildren<ct::LivePlotDialog *>().size() == 1);
+
+    ct::SignalValueEntry rpm;
+    rpm.signal_idx = static_cast<quint16>(signalIndexOf(config, QStringLiteral("RPM")));
+    rpm.physical_value = 2500.0f;
+    ct::SignalValueEntry oil;
+    oil.signal_idx = static_cast<quint16>(signalIndexOf(config, QStringLiteral("Oil Pressure")));
+    oil.physical_value = 3.0f;
+    emit link.signalValues(QList<ct::SignalValueEntry>() << rpm << oil);
+    CHECK(plot->history().points(0).size() == 1
+          && plot->history().points(0).first().value == 2500.0);
+    CHECK(plot->history().points(1).isEmpty()); // Boost had no reading; Oil is not plotted
+
+    plot->setPaused(true);
+    emit link.signalValues(QList<ct::SignalValueEntry>() << rpm);
+    CHECK(plot->history().points(0).size() == 1);
+    plot->setPaused(false);
+
+    plot->setChannels(QStringList() << QStringLiteral("Ghost") << QStringLiteral("Oil Pressure"));
+    CHECK(plot->channels() == QStringList() << QStringLiteral("Oil Pressure"));
+    emit link.signalValues(QList<ct::SignalValueEntry>() << oil);
+    CHECK(plot->history().points(0).size() == 1);
+    // Remembered for the next Plot…
+    CHECK(QSettings().value(QStringLiteral("livePlot/channels")).toStringList()
+          == QStringList() << QStringLiteral("Ghost") << QStringLiteral("Oil Pressure"));
+    const QList<QLabel *> info = plot->findChildren<QLabel *>();
+    bool said = false;
+    for (QLabel *l : info)
+        said = said || l->text().contains(QStringLiteral("Ghost"));
+    CHECK(said);
+
+    // Eight lanes at the most.
+    QStringList nine;
+    for (int i = 0; i < 9; ++i)
+        nine << QStringLiteral("RPM") + QString::number(i);
+    plot->setChannels(nine);
+    CHECK(QSettings().value(QStringLiteral("livePlot/channels")).toStringList().size()
+          == ct::LivePlotDialog::kMaxLanes);
+
+    // Closing Monitor Channels (which the main window keeps, hidden) closes
+    // the plot too.
+    d.show();
+    CHECK(plot->isVisible());
+    d.close();
+    CHECK(!plot->isVisible());
 }
 
 int main(int argc, char **argv)
@@ -272,6 +444,9 @@ int main(int argc, char **argv)
     testSelectionOrdersAndHides();
     testSelectionSurvivesRebuildAndSkipsUnmappedNames();
     testRowsFollowTheUnit();
+    testPlotHistory();
+    testPlotDraws();
+    testPlotFromMonitor();
 
     if (fails == 0) {
         std::printf("test_monitor_channels: all checks passed\n");

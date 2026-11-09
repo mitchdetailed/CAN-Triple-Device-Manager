@@ -42,16 +42,80 @@
 //
 // Channels are addressed by name, resolved here against the configuration's
 // signal map — a script that names a channel which does not exist is a compile
-// error, not a silent read of slot 0.
+// error, not a silent read of slot 0. One exception, said as a warning: for the
+// original CAN Triple, sig() of a device channel only a CAN Triple 2.0
+// publishes (the supply, vehicle sleep, Device Script Running) is the 0 that
+// unit would read, so a script written for a 2.0 still compiles for it;
+// setSig() of one is refused.
 //
-// Available: local variables, arithmetic (+ - * / %), comparison
-// (< <= > >= == ~=), and/or/not, if/elseif/else, while, numeric for with a
-// CONSTANT step, break, bare return, and the intrinsics
+// Available: local variables, arithmetic (+ - * / // %), comparison
+// (< <= > >= == ~=), and/or/not, the bitwise operators (& | ~ << >>),
+// if/elseif/else, while, numeric for with a CONSTANT step, break, return, the
+// script's own functions (below), and the intrinsics
 //   sig(name) setSig(name, v) abs min max floor ceil round sqrt
 //   clamp(x,lo,hi) lerp(a,b,t) select(c,a,b) wrap(x,lo,hi)
 //
-// Deliberately absent, each a compile error naming itself: tables, strings as
-// values, closures, function definitions other than the hooks, varargs, goto,
+// `//` is Lua's floor division: a // b is floor(a / b), and 0 when b is 0 as
+// a / 0 is. `%` is NOT Lua's: it keeps the dividend's sign (C's fmod), so
+// -1 % 3 is -1 here and 2 in Lua. `&`, `|`, binary `~` (xor) and unary `~`
+// (not) work on whole numbers in signed 32 bits: a fraction is cut off toward
+// zero, where Lua would refuse it, and a value beyond the range saturates.
+// A shift is by a constant from 0 to 31 written in the script: a << n is
+// a * 2^n and a >> n is floor(a / 2^n), so a negative number keeps its sign
+// where Lua's 64-bit shift would not. Precedence is Lua 5.4's: or, and,
+// comparisons, |, ~, &, shifts, + -, * / // %, unary, loosest first. Every
+// one compiles to arithmetic the VM already has (MATH_OP_AND/OR/XOR, MUL,
+// DIV, FLOOR), so it runs on every firmware that runs scripts.
+//
+// FUNCTIONS: a script may define its own at the top level, above the code
+// that calls them —
+//
+//   local function scaled(x, k) return x * k + 40 end
+//   function on_tick() setSig("Out", scaled(sig("In"), 0.5)) end
+//
+// (`local function` and `function` mean the same here). The VM has no call
+// instruction, so each call is compiled in place: the arguments into fresh
+// registers, the body, its value into the caller's register. Hence a function
+// cannot call itself; it sees its parameters, its own locals and the state,
+// buffers, messages and functions declared above it, never its caller's
+// locals; it returns one value, or nil (0) when it returns none; a call passes
+// exactly the arguments it names; and every call adds a copy of its body to
+// the script's instructions. A function nothing calls is still compiled once,
+// so its mistakes are reported, and then warned about.
+//
+// FRAMES (bytecode version 2; a CAN Triple 2.0 from firmware 2.0.12, which
+// says so in its capacity report): messages of Communications, named as there,
+// linked at the top level —
+//
+//   local keypad = buffer("Keypad Status", 8)  -- a receive message's frames
+//   local reply  = message("Keypad Reply")      -- a transmit message to send
+//
+// (buffer(2, "Name") and message(2, "Name") name the bus where two buses have
+// a message of that name; a buffer holds 8 frames unless told, up to the
+// unit's limit) — and then, in on_tick,
+//   count(b) byte(b, i) bits(b, start, len) bitsm sbits sbitsm id(b)
+//   length(b) lost(b)                                       read the oldest frame
+//   pop(b)                                                  reach the next
+//   setByte(m, i, v) setBits(m, start, len, v) setBitsm     set the frame's bytes
+//   clear(m) send(m)                                        clear them; send it
+// with bit fields in Communications' own numbering (a field's least
+// significant bit, DBC style; bits Intel, bitsm Motorola) and constant starts
+// and lengths. A script that links nothing compiles to version 1 as it always
+// did, so it still runs on every firmware.
+//
+// TABLES (bytecode version 3; a CAN Triple 2.0 from firmware 2.1.0): a lookup
+// table of Calculations > Tables read at inputs of the script's own, named by
+// its output channel, with one input per axis —
+//
+//   local limit = table("Torque Limit", rpm)            -- a 1-axis table
+//   local want  = table("Torque Request", rpm, pedal)   -- a 2-axis one
+//
+// by the unit's own arithmetic (the table's pass and the script read it the
+// same way, to the bit), leaving the table's output channel alone. A script
+// that reads no table compiles to the version it did before.
+//
+// Deliberately absent, each a compile error naming itself: Lua's tables ({}),
+// strings as values, closures, recursion, functions as values, varargs, goto,
 // repeat, `#`, concatenation, and the transcendentals (sin/cos/exp/log/pow and
 // `^`). The transcendentals are refused for a specific reason, not squeamishness
 // — IEEE-754 does not require them to be correctly rounded, so device libm and
@@ -60,13 +124,17 @@
 // trusted on the device (see DETERMINISM in script_vm.h).
 //
 // `and`/`or` yield 1.0/0.0 rather than Lua's operand values, and do NOT
-// short-circuit. Both are safe here because expressions in this subset have no
-// side effects — sig() is a pure read and setSig() is a statement — so the only
-// visible difference is the value, which the docs state.
+// short-circuit — unless the right side calls one of the script's functions,
+// which can set a channel or send a frame, and then it runs only when it
+// decides the answer, as in Lua. Elsewhere not short-circuiting is safe
+// because the rest of an expression has no side effects — sig() is a pure
+// read and setSig() is a statement — so the only visible difference is the
+// value, which the docs state.
 #pragma once
 
 #include <QByteArray>
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -80,15 +148,70 @@ namespace ct {
 
 class Configuration;
 
+// A message of the configuration a script may link (FRAMES, above): its row in
+// the device's message table and what a link to it holds.
+struct ScriptMessage {
+    QString name;          // its Communications section, as shown there
+    int bus = 1;           // 1..3
+    int index = 0;         // its row in the message table
+    bool transmit = false;
+    int bytes = 8;         // its length: what a link to it keeps or sets
+    quint32 canId = 0;     // its identifier
+    bool extended = false;
+    bool fd = false;
+    bool uds = false;      // a UDS request's message: its frames are the transport's
+    bool active = true;    // its bus is on
+    int frames = 1;        // the frames a send of it queues: its compound identifiers, or 1
+    bool scriptOnly = false; // sent by the script alone (MSGTX_SCRIPT_ONLY)
+    // A transmit message's own channels, which the unit packs over a send's
+    // bytes: each one's name and the value slot it is packed from. The
+    // simulator records their values at each send (SentFrame::packed).
+    struct Packed {
+        QString channel;
+        quint16 slot = 0;
+    };
+    QVector<Packed> packed;
+};
+
 // Channel name -> device signal slot. Built from the configuration's mapping so
 // a script names channels the same way the rest of the program does.
 struct ScriptSymbols {
     QHash<QString, quint16> signalIndex;
+    // Device channels the target never publishes and the mapping gave no slot:
+    // on the original CAN Triple, the ones only a CAN Triple 2.0 has
+    // (Channel::canTriple2Only). sig() of one is the 0 it would read there,
+    // with a warning; setSig() of one is refused.
+    QSet<QString> unpublishedDeviceChannels;
     // The channel table of the firmware the indices were resolved for — the
     // tables' capacity — which is what the device's verifier bounds a script's
     // channel references against. This build's ceiling until a mapping says
     // otherwise.
     int signalSlots = MAX_SIGNALS;
+    // The messages a script may link, in message-table order, and what the
+    // target allows its links (DeviceCapacity: scriptMaxLinks and the rest).
+    // `framesRefusal` is empty where the target runs frame buffers and
+    // otherwise says why it does not, which buffer() and message() then
+    // answer with.
+    QVector<ScriptMessage> messages;
+    QString framesRefusal = QStringLiteral("frame buffers need a CAN Triple 2.0");
+    int maxLinks = 0;
+    int maxDepth = 0;
+    int framePool = 0;
+    // The lookup tables a script may read (TABLES, above), by their output
+    // channel's name in lower case: each one's row in the device's list and its
+    // axes. `tablesRefusal` is empty where the target runs table() and
+    // otherwise says why it does not, which table() then answers with.
+    struct Table {
+        QString name; // its output channel, as written
+        int index = 0;
+        int axes = 1;
+    };
+    QHash<QString, Table> tables;
+    QString tablesRefusal = QStringLiteral("table() needs a CAN Triple 2.0");
+    // And the tables as the unit holds them, which the simulator reads
+    // (ScriptSimulator::setTables).
+    QVector<TableDef> tableDefs;
+    QVector<TableChunk> tableData;
 
     // Build from a configuration by running the device mapper. Returns false
     // with *error when the configuration itself cannot be mapped (the same
@@ -96,6 +219,8 @@ struct ScriptSymbols {
     // configuration that has no valid signal layout.
     static bool fromConfiguration(const Configuration &config, ScriptSymbols *out,
                                   QString *error);
+    // The same, from a mapping already made (mapWithScript has one).
+    static ScriptSymbols fromMapping(const MappingResult &mapped);
 };
 
 class ScriptCompiler
@@ -125,6 +250,18 @@ public:
         int registersUsed = 0;
         quint32 straightLineCost = 0;
         bool loopsPresent = false;
+
+        // The script's links (FRAMES), in link order: the local it was
+        // declared as and the message it names. Empty for a script of version
+        // 1. framePoolBytes is the RAM their buffers take on the unit
+        // (script_frame_pool_bytes), which counts in the configuration's.
+        struct Link {
+            QString local;       // "keypad"
+            ScriptMessage message;
+            int depth = 0;       // frames a buffer holds; 0 for a message to send
+        };
+        QVector<Link> links;
+        int framePoolBytes = 0;
     };
 
     static Result compile(const QString &source, const ScriptSymbols &symbols);

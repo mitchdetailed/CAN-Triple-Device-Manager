@@ -739,7 +739,8 @@ bool FirmwareUpdateDialog::backupConfiguration(QString *savedPath, QString *erro
         && tables.constants.isEmpty() && tables.relays.isEmpty()
         && tables.tables2x16Def.isEmpty() && tables.tables2x16Out.isEmpty()
         && tables.tables8x8Def.isEmpty() && tables.tables8x8Row.isEmpty()
-        && tables.integrators.isEmpty() && tables.scriptChunks.isEmpty();
+        && tables.tableDefs.isEmpty() && tables.tableData.isEmpty()
+        && tables.integrators.isEmpty() && tables.pid.isEmpty() && tables.scriptChunks.isEmpty();
     if (deviceEmpty) {
         // Not a failure. Writing a file full of nothing would be worse than
         // writing none: it looks like a backup, and restoring it later would
@@ -943,16 +944,7 @@ void FirmwareUpdateDialog::offerConfigurationRestore(const QString &backupPath)
         }
     }
 
-    QVector<ControlCanPayload> busSetups;
-    for (int i = 0; i < 3; ++i) {
-        ControlCanPayload setup {};
-        setup.bus_idx = quint8(i + 1);
-        setup.mode = restored.bus[i].enabled ? 1 : 0;
-        setup.baud_rate = busRateHz(restored.bus[i].rateKbps);
-        setup.data_baud_rate = busRateHz(restored.bus[i].dataRateKbps);
-        setup.termination = restored.bus[i].termination ? 1 : 0;
-        busSetups.append(setup);
-    }
+    const QVector<ControlCanPayload> busSetups = busSetupsOf(restored.bus);
 
     // A backup that was the unit's own project goes back with the
     // configuration and is stored again, as the Send command would store it.

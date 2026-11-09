@@ -28,6 +28,7 @@
 #include "../src/ui/counters_dialog.h"
 #include "../src/ui/integrators_dialog.h"
 #include "../src/ui/math_dialog.h"
+#include "../src/ui/pid_controllers_dialog.h"
 #include "../src/ui/tables_dialog.h"
 #include "../src/ui/timers_dialog.h"
 #include "../src/ui/window_memory.h"
@@ -170,6 +171,22 @@ void testIntegrators()
     CHECK(config.integratorRows[0].outputChannel == QStringLiteral("B"));
 }
 
+void testPidControllers()
+{
+    Configuration config;
+    for (const char *name : {"A", "B", "C"}) {
+        PidRow r;
+        r.outputChannel = QLatin1String(name);
+        r.measureChannel = QStringLiteral("M");
+        config.pidRows << r;
+    }
+    PidControllersDialog d(&config);
+    CHECK(moveFirstRowToBottom(d));
+    CHECK(config.pidRows.size() == 3);
+    CHECK(config.pidRows[2].outputChannel == QStringLiteral("A"));
+    CHECK(config.pidRows[0].outputChannel == QStringLiteral("B"));
+}
+
 // Constants: the rename tracking must move with the row. A math row reads K1;
 // after K1 is moved to the bottom and OK pressed, it must still read K1.
 void testConstants()
@@ -197,23 +214,25 @@ void testConstants()
     CHECK(config.mathRows[0].aChannel == QStringLiteral("K1")); // not "renamed"
 }
 
-// Tables: two 2x16 tables then one 8x8 in the tree; a move stays within its
-// kind, and the 8x8 — alone in its kind — cannot move at all. The math row
-// reading T1 must still read T1 afterwards (m_orig2x16 moved with the row).
+// Tables: one list, whatever the shape — two 1-axis tables and a 2-axis one
+// move past each other freely, as tables of any shape run in list order. The
+// math row reading T1 must still read T1 afterwards (m_orig moved with the
+// row).
 void testTables()
 {
     Configuration config;
     for (const char *name : {"T1", "T2"}) {
-        Table2x16Row r;
+        LookupTable r;
         r.outputChannel = QLatin1String(name);
-        r.xChannel = QStringLiteral("X");
-        config.table2x16Rows << r;
+        r.x.channel = QStringLiteral("X");
+        config.tables << r;
     }
-    Table8x8Row u;
+    LookupTable u;
+    u.axes = 2;
     u.outputChannel = QStringLiteral("U1");
-    u.xChannel = QStringLiteral("X");
-    u.yChannel = QStringLiteral("Y");
-    config.table8x8Rows << u;
+    u.x.channel = QStringLiteral("X");
+    u.y.channel = QStringLiteral("Y");
+    config.tables << u;
     MathRow consumer;
     consumer.aChannel = QStringLiteral("T1");
     consumer.aIsChannel = true;
@@ -223,26 +242,30 @@ void testTables()
     TablesDialog d(&config);
     QTreeWidget *t = tree(d);
     CHECK(t->topLevelItemCount() == 3);
+    CHECK(t->topLevelItem(0)->text(1) == QStringLiteral("1-axis"));
+    CHECK(t->topLevelItem(2)->text(1) == QStringLiteral("2-axis"));
 
     select(d, 0); // T1
     CHECK(!button(d, "moveUp")->isEnabled());
     CHECK(button(d, "moveDown")->isEnabled());
     button(d, "moveDown")->click();
-    CHECK(t->indexOfTopLevelItem(t->currentItem()) == 1); // T1 followed to the second 2x16 slot
-    CHECK(!button(d, "moveDown")->isEnabled());           // last of its kind: no crossing into 8x8
+    CHECK(t->indexOfTopLevelItem(t->currentItem()) == 1); // T1 followed to the second slot
+    CHECK(button(d, "moveDown")->isEnabled());            // and may go past the 2-axis table
     CHECK(button(d, "moveUp")->isEnabled());
 
-    select(d, 2); // U1, alone among the 8x8 tables
-    CHECK(!button(d, "moveUp")->isEnabled());
+    select(d, 2); // U1, last
+    CHECK(button(d, "moveUp")->isEnabled());
     CHECK(!button(d, "moveDown")->isEnabled());
     button(d, "moveDown")->click(); // refused, nothing changes
     CHECK(t->topLevelItemCount() == 3);
+    button(d, "moveUp")->click();   // U1 between T2 and T1
+    CHECK(t->indexOfTopLevelItem(t->currentItem()) == 1);
 
     pressOk(d);
-    CHECK(config.table2x16Rows.size() == 2);
-    CHECK(config.table2x16Rows[0].outputChannel == QStringLiteral("T2"));
-    CHECK(config.table2x16Rows[1].outputChannel == QStringLiteral("T1"));
-    CHECK(config.table8x8Rows.size() == 1 && config.table8x8Rows[0].outputChannel == QStringLiteral("U1"));
+    CHECK(config.tables.size() == 3);
+    CHECK(config.tables[0].outputChannel == QStringLiteral("T2"));
+    CHECK(config.tables[1].outputChannel == QStringLiteral("U1") && config.tables[1].axes == 2);
+    CHECK(config.tables[2].outputChannel == QStringLiteral("T1"));
     CHECK(config.mathRows.size() == 1);
     CHECK(config.mathRows[0].aChannel == QStringLiteral("T1")); // not "renamed"
 }
@@ -332,10 +355,10 @@ void testOutputsKeepTheirValueNames()
     k.name = QStringLiteral("Mode");
     k.dataType = QStringLiteral("u8");
     config.constantRows << k;
-    Table2x16Row t;
+    LookupTable t;
     t.outputChannel = QStringLiteral("Gear");
-    t.xChannel = QStringLiteral("X");
-    config.table2x16Rows << t;
+    t.x.channel = QStringLiteral("X");
+    config.tables << t;
     const QMap<int, QString> names{{0, QStringLiteral("Off")}, {1, QStringLiteral("On")}};
     for (const QString &n : {QStringLiteral("Mode"), QStringLiteral("Gear")}) {
         Channel ch;
@@ -371,6 +394,7 @@ int main(int argc, char **argv)
     testTimers();
     testCounters();
     testIntegrators();
+    testPidControllers();
     testConstants();
     testOutputsKeepTheirValueNames();
     testTables();

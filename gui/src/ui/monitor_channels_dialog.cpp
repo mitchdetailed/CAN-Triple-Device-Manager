@@ -27,6 +27,7 @@
 #include "../model/channel.h"
 #include "../model/device_mapper.h"
 #include "../protocol/device_session.h"
+#include "live_plot_dialog.h"
 #include "monitor_channel_select_dialog.h"
 
 namespace ct {
@@ -228,6 +229,12 @@ MonitorChannelsDialog::MonitorChannelsDialog(DeviceLink *link, Configuration *co
         rebuildRows(/*keepOverrides=*/true); // back to name order
     });
     selectRow->addWidget(m_showAllButton);
+    m_plotButton = new QPushButton(tr("Plot…"), this);
+    m_plotButton->setObjectName(QStringLiteral("plotChannels"));
+    m_plotButton->setToolTip(tr("Draw up to %1 channels against time, live.")
+                                 .arg(LivePlotDialog::kMaxLanes));
+    connect(m_plotButton, &QPushButton::clicked, this, &MonitorChannelsDialog::onPlot);
+    selectRow->addWidget(m_plotButton);
     m_selectionLabel = new QLabel(this);
     m_selectionLabel->setObjectName(QStringLiteral("selectionLabel"));
     selectRow->addWidget(m_selectionLabel);
@@ -519,6 +526,21 @@ void MonitorChannelsDialog::onSelectChannels()
     rebuildRows(/*keepOverrides=*/true); // the order is decided as the rows are built
 }
 
+void MonitorChannelsDialog::onPlot()
+{
+    if (m_plotDialog) {
+        m_plotDialog->raise();
+        m_plotDialog->activateWindow();
+        return;
+    }
+    QStringList channels = QSettings().value(QStringLiteral("livePlot/channels")).toStringList();
+    if (channels.isEmpty())
+        channels = m_selection.mid(0, LivePlotDialog::kMaxLanes);
+    m_plotDialog = new LivePlotDialog(m_link, m_config, channels, this);
+    m_plotDialog->setAttribute(Qt::WA_DeleteOnClose);
+    m_plotDialog->show();
+}
+
 // Hides the rows outside the selection; the order was settled when the rows
 // were built (rebuildRows). "Chosen" is judged by name against the rows that
 // exist, so a selection made of names the document does not map shows every
@@ -773,6 +795,10 @@ void MonitorChannelsDialog::updateOverrideSummary()
 void MonitorChannelsDialog::closeEvent(QCloseEvent *event)
 {
     clearAllOverrides(true);
+    // The main window keeps this dialog and hides it, so the plot, a window of
+    // its own, is closed here rather than left behind it.
+    if (m_plotDialog)
+        m_plotDialog->close();
     QDialog::closeEvent(event);
 }
 

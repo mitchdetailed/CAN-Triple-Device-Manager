@@ -60,6 +60,12 @@ UnitTargetCheck checkUnitTarget(const Configuration &config, const DeviceCapacit
     return out;
 }
 
+UnitTargetCheck checkTargetChange(const Configuration &config, const DeviceCapacity &to,
+                                  const std::function<MappingResult(const Configuration &)> &map)
+{
+    return checkUnitTarget(config, to, map);
+}
+
 QString targetName(const DeviceCapacity &target)
 {
     return target.label.isEmpty() ? QStringLiteral("this program's built-in numbers")

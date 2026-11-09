@@ -16,7 +16,9 @@ The **Math Channel** editor holds:
 - **Output Channel:** — the channel the result is written to, picked with **Select…**. Because this *writes* the channel, the picker warns when something else already writes it (two writers overwrite each other).
 - **Active** — an inactive row is kept in the configuration but not evaluated.
 
-OK refuses an input set to Channel with no channel chosen ("Please select a channel for Input A.") and an empty output ("Please select an output channel."). Operands the operation does not read are stored as defaults, so the row reads back from the device exactly as it was sent.
+OK refuses an input set to Channel with no channel chosen ("Please select a channel for Input A.") and an empty output ("Please select an output channel."), and an exponential moving average whose time constant is a constant of 0 or less. Operands the operation does not read are stored as defaults, so the row reads back from the device exactly as it was sent.
+
+An operation the configuration's target does not run — the exponential moving average, before CAN Triple 2.0 firmware 2.0.12 — is greyed in the list, with the reason as its tooltip.
 
 ## Operations
 
@@ -70,7 +72,49 @@ else C.</td></tr>
 <tr><td>30</td><td>Wrap (A into B..C)</td><td>3</td><td>A wrapped into the range
 [B, C) — the result is always ≥ B and &lt; C (an angle wrapped into 0..360, for
 example). If C ≤ B, wrapping is disabled.</td></tr>
+<tr><td>31</td><td>Exponential moving average (A over B s)</td><td>2</td><td>A
+smoothed, B the time constant in seconds: see
+<a href="#ema">Exponential moving averages</a> below. A CAN Triple 2.0 from
+firmware 2.0.12.</td></tr>
+<tr><td>32</td><td>Rate of change (A per second, smoothed over B s)</td><td>2</td>
+<td>How fast A is changing, in A's units per second, smoothed with a time
+constant of B seconds (0: not smoothed). See <a href="#memory">Operations with
+a memory</a>; this and the four below are a CAN Triple 2.0's from firmware
+2.1.0.</td></tr>
+<tr><td>33</td><td>Slew limit (A at B per second)</td><td>2</td><td>Follows A,
+moving no faster than B units per second.</td></tr>
+<tr><td>34</td><td>Hold (A while B &gt; 0)</td><td>2</td><td>A while B &gt; 0;
+otherwise the last value it had.</td></tr>
+<tr><td>35</td><td>Peak hold (highest A since B &gt; 0)</td><td>2</td><td>A while
+B &gt; 0; otherwise the highest A since B was last &gt; 0.</td></tr>
+<tr><td>36</td><td>Trough hold (lowest A since B &gt; 0)</td><td>2</td><td>A while
+B &gt; 0; otherwise the lowest A since B was last &gt; 0.</td></tr>
 </table>
+
+<a id="ema"></a>
+
+## Exponential moving averages
+
+An exponential moving average smooths a channel: a noisy pressure, a fuel level that slops about, a wheel speed that steps. Its output follows Input A, but slowly: 100 times a second it moves toward A by a share of the gap between them, so a step in A is **63 %** of the way through B seconds later, 86 % after 2 × B and **95 %** after 3 × B. Input B, the **time constant**, is how slow: 0.1 s takes the edge off a jittery reading, 5 s or more steadies a fuel level. It can be a channel too, read on every pass.
+- **Time, not frames.** The average moves on the calculation pass, by the time the pass covers, and not when a received frame changes A. However fast or irregularly A's message arrives, the same time constant smooths it the same. (An average over the last N samples taken at the 100 Hz pass is close to a time constant of N × 5 ms.)
+- **Where it starts.** The average starts at A's first value of its own, so it does not climb from 0 at every power-up. For a received channel that is the value its message brings when it first arrives; until then the output is A itself (the channel's default). For anything else — a calculation, a device channel, a constant — it starts at once. Sending a configuration starts every average again from its input.
+- **Kept across power cycles.** If the output channel is kept across power cycles (its **Kept** box in the [Channel Editor](channels.md)), the average holds the value it came back with until A has a value of its own, and averages on from it.
+- **No time constant.** A time constant of 0 or less averages nothing: the output is A. The editor refuses a constant of 0, and [Check Channels](validation-report.md) warns of one.
+- **No number.** While A is not a number (NaN) the average holds where it was.
+
+> **Note:** The average is the output channel's own value, so nothing else should write that channel: another row writing it moves the average too.
+
+<a id="memory"></a>
+
+## Operations with a memory
+
+A CAN Triple 2.0 with firmware 2.1.0 or later has five more operations that remember, beside the average. Like it, they run on the calculation pass and by the time the pass covers, not by the frames that bring A.
+- **Rate of change** — how fast A changes, in A's units per second: a speed from a distance, a pressure's rise. The first pass gives 0, since a rate needs two readings. B smooths it as the average does, B seconds the time constant; a rate taken over 10 ms is jumpy, so 0.2 s or so usually helps. B of 0 is the rate itself.
+- **Slew limit** — follows A, but moves at most B units a second: a commanded output that must not jump. It starts at A, and B of 0 or less is A at once.
+- **Hold** — A while B &gt; 0, and otherwise the last value it had: a reading frozen while a condition says it is unreliable.
+- **Peak hold** and **Trough hold** — A while B &gt; 0; once B is not, the highest (or lowest) A since. B is the reset: a condition that is true for a moment starts a new peak from the reading then.
+
+Sending a configuration starts each of them again from its input. Their memory is the output channel's own value, as the average's is, so nothing else should write that channel.
 
 ## Conventions and guards
 - **Boolean convention: true = value &gt; 0.** The logical operations and Select test their inputs against 0, and every comparison and logical operation produces exactly 1 or 0. This is the same convention [User Conditions](conditions.md), [counters](counters.md) and [timers](timers.md) use, so their outputs interoperate freely.

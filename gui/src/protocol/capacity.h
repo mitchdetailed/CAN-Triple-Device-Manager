@@ -115,6 +115,12 @@ struct DeviceCapacity {
     // "can-triple-1.0.10.ctf (firmware 1.0.10)". Empty for builtIn(). Not
     // part of sameLayout(): two sources describing one layout ARE one layout.
     QString label;
+    // The firmware version they came from, for people ("2.0.11"): set when the
+    // source said, a firmware image or a unit that reported its version. Empty
+    // for builtIn() and in files saved before it was kept (targetFirmwareVersion,
+    // target_features.h, reads an old label then). Like `label` it says where
+    // the numbers came from, not what they are, so no part of sameTarget().
+    QString firmware;
 
     // Retained values: the counters and integrators whose value the unit keeps
     // across power cycles (Preserve). Stated by the 2.0 line's report (format
@@ -177,6 +183,11 @@ struct DeviceCapacity {
     // in continuation records after its own. Elsewhere a rule is one record of
     // up to CRC8_MAX_ELEMENTS.
     bool crc8LongRules() const { return (crc8Features & CAPACITY_CRC8_LONG_RULES) != 0; }
+    // The checksum rule (a CAN Triple 2.0 from store v26, firmware 2.1.0): a CRC
+    // of 16 bits, a SUM or an XOR of 4..16 bits at any start bit in either byte
+    // order, of bytes or nibbles, negated, and the LENGTH and DATAID elements.
+    // Its CRC8 record is 32 bytes, the rule's six after the 26 (V2_CRC8_*).
+    bool crc8Algorithms() const { return (crc8Features & CAPACITY_CRC8_ALGORITHMS) != 0; }
     int crc8RecordElements() const
     {
         return crc8LongRules() ? CRC8_V2_RECORD_ELEMENTS : CRC8_MAX_ELEMENTS;
@@ -205,6 +216,13 @@ struct DeviceCapacity {
     {
         return (canFeatures & CAPACITY_CAN_UDS_REQUESTS) != 0 && limitOf(DeviceTable::Uds) > 0;
     }
+    // Lookup tables of any shape (a CAN Triple 2.0 from firmware 2.0.12, store
+    // v25): the unit has the two tables that hold them. Without them a table
+    // goes to the device as a 2x16 or an 8x8, when it fits one.
+    bool flexibleTables() const
+    {
+        return limitOf(DeviceTable::TableDefs) > 0 && limitOf(DeviceTable::TableData) > 0;
+    }
     // Compound identifiers of 32 bits (Mitch, 2026-10-10): of every message on
     // a CAN Triple 2.0 from 2.0.6; of received messages on a CAN Triple from
     // 1.0.16 too, there with the mask's upper half in whole hex digits. Without
@@ -214,7 +232,82 @@ struct DeviceCapacity {
     {
         return (canFeatures & (CAPACITY_CAN_SELECTOR_32 | CAPACITY_CAN_SELECTOR_32_RX)) != 0;
     }
+    // The gateway's functions (a CAN Triple 2.0 from firmware 2.1.0, store v26):
+    // messages sent on a change, on an event and on receipt, alive counters and
+    // received identifiers under a mask, each stated and with the message
+    // options' table to hold them (DeviceTable::MsgOptions); vehicle sleep (the
+    // bus setup's idle time); and a frame too long for a classic bus dropped and
+    // counted rather than cut to 8 bytes.
+    bool messageOptions() const { return limitOf(DeviceTable::MsgOptions) > 0; }
+    // PID controllers (the same firmware): a table to hold them.
+    bool pidControllers() const { return limitOf(DeviceTable::Pid) > 0; }
+    bool txModes() const { return (canFeatures & CAPACITY_CAN_TX_MODES) != 0 && messageOptions(); }
+    bool aliveCounters() const
+    {
+        return (canFeatures & CAPACITY_CAN_ALIVE_COUNTERS) != 0 && messageOptions();
+    }
+    bool rxIdMask() const { return (canFeatures & CAPACITY_CAN_RX_ID_MASK) != 0 && messageOptions(); }
+    bool busSleep() const { return (canFeatures & CAPACITY_CAN_BUS_SLEEP) != 0; }
+    bool fdClassicDrop() const { return (canFeatures & CAPACITY_CAN_FD_CLASSIC_DROP) != 0; }
+    // Diagnostic requests answered as an ECU (firmware 2.1.0): stated, and with
+    // the UDS requests' table its records go in.
+    bool diagResponder() const
+    {
+        return (canFeatures & CAPACITY_CAN_DIAG_RESPONDER) != 0 && udsRequests();
+    }
+    // A UDS request's channels packed over its bytes (firmware 2.1.0).
+    bool udsRequestChannels() const
+    {
+        return (canFeatures & CAPACITY_CAN_UDS_REQUEST_CHANNELS) != 0 && udsRequests();
+    }
     bool sameCan(const DeviceCapacity &other) const { return canFeatures == other.canFeatures; }
+
+    // What the unit does beside its configuration's tables: CAPACITY_DEVICE_*
+    // from a CAN Triple 2.0's report from firmware 2.1.0, 0 everywhere else. A
+    // fact about the unit, not about what a configuration can do, so no part of
+    // sameTarget().
+    int deviceFeatures = 0;
+    bool keepsEventLog() const { return (deviceFeatures & CAPACITY_DEVICE_EVENT_LOG) != 0; }
+
+    // The maths ops the unit runs, 0 .. mathOps - 1 (MathOp): through EMA on a
+    // CAN Triple 2.0 from firmware 2.0.12 and through MINHOLD from 2.1.0, whose
+    // reports say (math_op_count); MATH_OP_COUNT_BEFORE_EMA from every other
+    // report and builtIn(). Not part of sameLayout(): no table moves for it.
+    int mathOps = MATH_OP_COUNT_BEFORE_EMA;
+    bool runsMathOp(int op) const { return op >= 0 && op < mathOps; }
+    // Exponential moving averages (MATH_OP_EMA).
+    bool movingAverages() const { return runsMathOp(MATH_OP_EMA); }
+    // The other ops with a memory: RATE, SLEW, HOLD, MAXHOLD and MINHOLD.
+    bool memoryMaths() const { return runsMathOp(MATH_OP_MINHOLD); }
+    bool sameMaths(const DeviceCapacity &other) const { return mathOps == other.mathOps; }
+
+    // The device script's bytecode (script_vm.h): the newest version the unit
+    // runs — 2 on a CAN Triple 2.0 from firmware 2.0.12 and 3 from 2.1.0, whose
+    // reports say (script_version); 1 from every other report and builtIn() —
+    // and, from version 2, what its FRAME BUFFERS may take: links, the frames a
+    // receive buffer holds, their bytes in all, and the frames a tick's sends
+    // queue. The frame opcodes' costs are in scriptCosts, at their opcodes. Not
+    // part of sameLayout(): no table moves for them.
+    int scriptVersion = 1;
+    int scriptMaxLinks = 0;
+    int scriptMaxDepth = 0;
+    int scriptMaxSends = 0;
+    int scriptFramePool = 0;
+    // A script may link messages (buffer(), message() and send() in Lua), and
+    // a transmit message may be sent by the script alone (MSGTX_SCRIPT_ONLY).
+    bool scriptFrames() const { return scriptVersion >= 2 && scriptMaxLinks > 0; }
+    // A script may read a lookup table at inputs of its own (table() in Lua;
+    // version 3, firmware 2.1.0), which takes the tables of any shape.
+    bool scriptTables() const
+    {
+        return scriptVersion >= SCRIPT_VERSION_WITH_TABLES && flexibleTables();
+    }
+    bool sameScriptFrames(const DeviceCapacity &other) const
+    {
+        return scriptVersion == other.scriptVersion && scriptMaxLinks == other.scriptMaxLinks
+               && scriptMaxDepth == other.scriptMaxDepth && scriptMaxSends == other.scriptMaxSends
+               && scriptFramePool == other.scriptFramePool;
+    }
 
     // Where the unit keeps names. LABEL_STORE_BYTES on a CAN Triple 2.0 whose
     // names are in its label store: its message, signal and relay records are
@@ -276,6 +369,14 @@ struct DeviceCapacity {
     // The unit reads a channel's message index in twelve bits (wire_structs.h,
     // SIG_MSG_HI_*): it came with the plan, in the same store version.
     bool wideMessageIndex() const { return plansTables(); }
+    // Message events as the 2.0's engine takes them from firmware 2.0.3: a timer
+    // whose start or stop is a message term runs on the received frames as well
+    // as the pass, and a counter's message input steps on every event. No report
+    // states it; it came with the plan, in 2.0.3. A CAN Triple (1.x), and a 2.0
+    // before that, read a timer's message terms on the 10 ms pass alone, after
+    // each received frame has spent its event, and step a counter on an event
+    // only when its previous evaluation saw none (validation.cpp says so).
+    bool actsOnEveryMessageEvent() const { return plansTables(); }
     bool samePlan(const DeviceCapacity &other) const { return plan == other.plan; }
     // The most of a table a configuration may have on this target: its
     // ceiling on one that takes a plan (where the budget decides the rest:
@@ -311,7 +412,8 @@ struct DeviceCapacity {
     bool sameTarget(const DeviceCapacity &other) const
     {
         return sameLayout(other) && sameRetained(other) && sameScriptModel(other)
-               && sameCrc8(other) && sameCan(other) && sameLabels(other) && samePlan(other);
+               && sameCrc8(other) && sameCan(other) && sameMaths(other)
+               && sameScriptFrames(other) && sameLabels(other) && samePlan(other);
     }
 
     int capacityOf(DeviceTable table) const;
@@ -327,8 +429,9 @@ struct DeviceCapacity {
 
     // The shape a .ct3 body holds: {"label", "storeVersion", "tables":
     // [[capacity, itemSize], ...]} in DeviceTable order, then "retained",
-    // "script" (budget, costs), "crc8" (features) and "plan" (the PlanBudget)
-    // where the source stated them. fromJson yields a
+    // "script" (budget, costs, and from version 2 version, links, depth, sends
+    // and pool), "crc8" (features), "maths" (ops) and "plan"
+    // (the PlanBudget) where the source stated them. fromJson yields a
     // `reported` capacity — a file only ever records a chosen one — and
     // refuses an object with no tables, which is not a target at all.
     QJsonObject toJson() const;

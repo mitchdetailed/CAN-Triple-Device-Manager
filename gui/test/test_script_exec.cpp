@@ -55,7 +55,7 @@ static uint8_t load(const ScriptInstr *code, uint32_t n, uint16_t numState = 8)
     h.entry_tick = 0;
     h.entry_rx = SCRIPT_NO_ENTRY;
     h.entry_tx = SCRIPT_NO_ENTRY;
-    h.reserved = 0;
+    h.links = 0;
     std::memcpy(g_image, &h, sizeof(h));
     std::memcpy(g_image + sizeof(h), code, h.code_bytes);
     ((ScriptHeader *)g_image)->code_crc32 =

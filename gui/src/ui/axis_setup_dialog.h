@@ -35,6 +35,10 @@ public:
         bool interp = true;
         QList<double> sites;
         int maxSites = 8;
+        // What a site may be once a channel is chosen: a lookup table's axis
+        // keeps its sites in a type of its own, or on Default in its channel's
+        // (lookup_table.h). Unset: the channel's range and decimals.
+        std::function<CellSpec(const QString &channel)> spec;
     };
 
     AxisSetupDialog(Configuration *config, const Axis &axis, const ConfigPatch &livePatch,

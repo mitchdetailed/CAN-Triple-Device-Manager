@@ -59,7 +59,7 @@ static int failures = 0;
 // re-reading something this build just WROTE passes it: the pre-14 legacy
 // protection keys migrate only when the file actually predates 14, so handing
 // such a call a stale number would ratchet a Read Only section into Hidden.
-static constexpr int kCurrentSchemaVersion = 25;
+static constexpr int kCurrentSchemaVersion = 28;
 // A .ct3 fileVersion this build has never heard of, for checking that a file
 // from a NEWER release is refused rather than half-read. DERIVED, not typed:
 // it was the literal 14 until 2.3.0, the 13 -> 14 schema bump caught it up, and
@@ -357,9 +357,10 @@ static void testMapper()
     // channels, which every Send carries whether or not the document reads one.
     // They are allocated LAST, so the document's own indices checked below do
     // not move — which is the property that makes the change invisible here
-    // beyond this count.
+    // beyond this count. This is a CAN Triple configuration, so the device
+    // channels are the CAN Triple's: every id before the supply block.
     const int kDocSignals = 4;
-    CHECK(mapped.tables.signalConfigs.size() == kDocSignals + DEVCH_TOTAL);
+    CHECK(mapped.tables.signalConfigs.size() == kDocSignals + DEVCH_SUPPLY);
     if (mapped.tables.signalConfigs.size() >= kDocSignals) {
         const CanSignalConfig &sig = mapped.tables.signalConfigs[0];
         CHECK(sigMsgIdx(sig) == 0);
@@ -692,25 +693,32 @@ static void testConfigJson()
 
         Configuration legacy;
         CHECK(legacy.loadFromFile(legacyPath, &error));
-        CHECK(legacy.table2x16Rows.size() == 1);
-        if (legacy.table2x16Rows.size() == 1) {
-            const Table2x16Row &lt = legacy.table2x16Rows[0];
+        CHECK(legacy.tables.size() == 1);
+        if (legacy.tables.size() == 1) {
+            const LookupTable &lt = legacy.tables[0];
+            CHECK(lt.axes == 1);
             CHECK(lt.outputChannel == QStringLiteral("LegacyOut"));
-            CHECK(lt.xSites.size() == 8); // 8 sites, not padded to 16
-            CHECK(lt.outputs.size() == 8);
-            CHECK(qFuzzyCompare(lt.xSites.last(), 70.0));
+            CHECK(lt.x.sites.size() == 8); // 8 sites, not padded to 16
+            CHECK(lt.values.size() == 8);
+            CHECK(qFuzzyCompare(lt.x.sites.last(), 70.0));
+            // Its channel is not in the document: the axis stays the float it
+            // came in as, shown at the decimals its sites need.
+            CHECK(!lt.x.channelType && lt.x.dataType == QStringLiteral("float")
+                  && lt.x.decimalPlaces == 0);
         }
 
-        // Re-save: the new key carries the data and the legacy key is gone.
+        // Re-save (schema 26): the one key carries the data, and neither older
+        // key is written again.
         QTemporaryFile resavedFile;
         CHECK(resavedFile.open());
         const QString resavedPath = resavedFile.fileName();
         resavedFile.close();
         CHECK(legacy.saveToFile(resavedPath, &error));
         const QJsonObject resaved = configBodyOf(resavedPath);
-        CHECK(resaved.contains(QStringLiteral("tables2x16")));
+        CHECK(resaved.contains(QStringLiteral("tables")));
         CHECK(!resaved.contains(QStringLiteral("tables2x8")));
-        CHECK(resaved["tables2x16"].toArray().size() == 1);
+        CHECK(!resaved.contains(QStringLiteral("tables2x16")));
+        CHECK(resaved["tables"].toArray().size() == 1);
 
         // An intentionally EMPTY new-format array must not fall back to a
         // legacy key that happens to still be present.
@@ -726,7 +734,7 @@ static void testConfigJson()
         bf.close();
         Configuration both;
         CHECK(both.loadFromFile(bothPath, &error));
-        CHECK(both.table2x16Rows.isEmpty());
+        CHECK(both.tables.isEmpty());
     }
 
     // ---- schema 12: the two-axis table is an 8x8, and a schema-11 file's 4x4
@@ -777,23 +785,24 @@ static void testConfigJson()
 
         Configuration migrated;
         CHECK(migrated.loadFromFile(p11, &error));
-        CHECK(migrated.table8x8Rows.size() == 1);
-        if (migrated.table8x8Rows.size() == 1) {
-            const Table8x8Row &t = migrated.table8x8Rows[0];
+        CHECK(migrated.tables.size() == 1);
+        if (migrated.tables.size() == 1) {
+            const LookupTable &t = migrated.tables[0];
+            CHECK(t.axes == 2);
             CHECK(t.outputChannel == QStringLiteral("Ignition"));
-            CHECK(t.xChannel == QStringLiteral("LoadAxis"));
-            CHECK(t.yChannel == QStringLiteral("RpmAxis"));
-            CHECK(t.xInterp && !t.yInterp);
+            CHECK(t.x.channel == QStringLiteral("LoadAxis"));
+            CHECK(t.y.channel == QStringLiteral("RpmAxis"));
+            CHECK(t.x.interp && !t.y.interp);
             CHECK(t.decimalPlaces == 1);
             // Counts preserved: 4 and 3, NOT widened to 8 and not clipped.
-            CHECK(t.xSites.size() == 4);
-            CHECK(t.ySites.size() == 3);
-            CHECK(t.outputs.size() == 12);
-            CHECK(qFuzzyCompare(t.xSites.value(3), 40.0));
-            CHECK(qFuzzyCompare(t.ySites.value(2), 3000.0));
+            CHECK(t.x.sites.size() == 4);
+            CHECK(t.y.sites.size() == 3);
+            CHECK(t.values.size() == 12);
+            CHECK(qFuzzyCompare(t.x.sites.value(3), 40.0));
+            CHECK(qFuzzyCompare(t.y.sites.value(2), 3000.0));
             // Cells in order, still strided by the row's own X width.
-            CHECK(t.outputs.value(0) == 0.0);                       // cell(0,0)
-            CHECK(qFuzzyCompare(t.outputs.value(2 * 4 + 3), 23.0)); // cell(3,2)
+            CHECK(t.values.value(0) == 0.0);                       // cell(0,0)
+            CHECK(qFuzzyCompare(t.values.value(2 * 4 + 3), 23.0)); // cell(3,2)
         }
 
         // ...and it lands in the TOP-LEFT of the wire's fixed 8-wide grid: the
@@ -841,25 +850,27 @@ static void testConfigJson()
         CHECK(migrated.saveToFile(p12, &error));
         const QJsonObject saved = configBodyOf(p12);
         CHECK(saved["fileVersion"].toInt() == kCurrentSchemaVersion);
-        CHECK(saved.contains(QStringLiteral("tables8x8")));
+        CHECK(saved.contains(QStringLiteral("tables")));
+        CHECK(!saved.contains(QStringLiteral("tables8x8")));
         CHECK(!saved.contains(QStringLiteral("tables4x4")));
-        CHECK(saved["tables8x8"].toArray().size() == 1);
+        CHECK(saved["tables"].toArray().size() == 1);
 
-        // Full schema-12 round trip: everything above survives save and reload,
-        // including the widths only an 8x8 can hold.
+        // Full round trip: everything above survives save and reload,
+        // including the widths only an 8x8 could hold.
         Configuration wide;
-        Table8x8Row full;
+        LookupTable full;
+        full.axes = 2;
         full.outputChannel = QStringLiteral("Wide");
-        full.xChannel = QStringLiteral("LoadAxis");
-        full.yChannel = QStringLiteral("RpmAxis");
+        full.x.channel = QStringLiteral("LoadAxis");
+        full.y.channel = QStringLiteral("RpmAxis");
         for (int k = 0; k < TABLE_8X8_SITES; ++k) {
-            full.xSites.append(k * 10);
-            full.ySites.append(k * 100);
+            full.x.sites.append(k * 10);
+            full.y.sites.append(k * 100);
         }
         for (int y = 0; y < TABLE_8X8_SITES; ++y)
             for (int x = 0; x < TABLE_8X8_SITES; ++x)
-                full.outputs.append(x + 10 * y);
-        wide.table8x8Rows.append(full);
+                full.values.append(x + 10 * y);
+        wide.tables.append(full);
 
         QTemporaryFile fw;
         CHECK(fw.open());
@@ -868,15 +879,18 @@ static void testConfigJson()
         CHECK(wide.saveToFile(pw, &error));
         Configuration wideBack;
         CHECK(wideBack.loadFromFile(pw, &error));
-        CHECK(wideBack.table8x8Rows.size() == 1);
-        if (wideBack.table8x8Rows.size() == 1) {
-            const Table8x8Row &t = wideBack.table8x8Rows[0];
-            CHECK(t.xSites.size() == TABLE_8X8_SITES);
-            CHECK(t.ySites.size() == TABLE_8X8_SITES);
-            CHECK(t.outputs.size() == 64);
-            CHECK(qFuzzyCompare(t.xSites.value(7), 70.0));
-            CHECK(qFuzzyCompare(t.ySites.value(7), 700.0));
-            CHECK(qFuzzyCompare(t.outputs.value(63), 77.0)); // cell(7,7)
+        CHECK(wideBack.tables.size() == 1);
+        if (wideBack.tables.size() == 1) {
+            const LookupTable &t = wideBack.tables[0];
+            CHECK(t.axes == 2);
+            CHECK(t.x.sites.size() == TABLE_8X8_SITES);
+            CHECK(t.y.sites.size() == TABLE_8X8_SITES);
+            CHECK(t.values.size() == 64);
+            CHECK(qFuzzyCompare(t.x.sites.value(7), 70.0));
+            CHECK(qFuzzyCompare(t.y.sites.value(7), 700.0));
+            CHECK(qFuzzyCompare(t.values.value(63), 77.0)); // cell(7,7)
+            // Saved on Default, its axes come back on Default.
+            CHECK(t.x.channelType && t.y.channelType);
         }
 
         // A file from a build that does not exist yet is still refused — the
@@ -2314,8 +2328,9 @@ SIG_VALTYPE_ 1600 BoostF : 1;
     CHECK(mr.ok());
     // 2 identifiers × (Selector + one Val) = 4 signals; Selector appears twice
     // (a distinct gated receive signal per identifier). Plus the device
-    // channels, which ride every Send regardless of what the document says.
-    CHECK(mr.tables.signalConfigs.size() == 4 + DEVCH_TOTAL);
+    // channels, which ride every Send regardless of what the document says:
+    // the CAN Triple's, every id before the supply block.
+    CHECK(mr.tables.signalConfigs.size() == 4 + DEVCH_SUPPLY);
     const int selIdx = mr.channelToSignal.value(QStringLiteral("selector"), -1);
     const int aIdx = mr.channelToSignal.value(QStringLiteral("vala"), -1);
     CHECK(selIdx >= 0 && aIdx >= 0);
@@ -3627,7 +3642,11 @@ static int v2RecordBytes(quint8 writeCmd)
     case CMD_WRITE_INTEG_CFG: return int(sizeof(IntegratorConfig));
     case CMD_WRITE_CRC8_CFG: return int(sizeof(Crc8Config));
     case CMD_WRITE_UDS_CFG: return int(sizeof(UdsConfig));
+    case CMD_WRITE_TABLE_DEF: return int(sizeof(TableDef));
+    case CMD_WRITE_TABLE_DATA: return int(sizeof(TableChunk));
     case CMD_WRITE_SCRIPT: return int(sizeof(ScriptChunk));
+    case CMD_WRITE_MSG_OPTIONS: return int(sizeof(MessageOptionConfig));
+    case CMD_WRITE_PID_CFG: return int(sizeof(PidConfig));
     default: return 0;
     }
 }
@@ -3855,6 +3874,10 @@ static int tableOfWrite(quint8 writeCmd)
     case CMD_WRITE_SCRIPT: return int(DeviceTable::Script);
     case CMD_WRITE_CRC8_CFG: return int(DeviceTable::Crc8);
     case CMD_WRITE_UDS_CFG: return int(DeviceTable::Uds);
+    case CMD_WRITE_TABLE_DEF: return int(DeviceTable::TableDefs);
+    case CMD_WRITE_TABLE_DATA: return int(DeviceTable::TableData);
+    case CMD_WRITE_MSG_OPTIONS: return int(DeviceTable::MsgOptions);
+    case CMD_WRITE_PID_CFG: return int(DeviceTable::Pid);
     default: return -1;
     }
 }
@@ -4845,6 +4868,142 @@ static void testUdsRequest()
     for (const QString &s : countsExceeding(counts, queued, 0, 0, 0, queued.plan.arenaBytes))
         ram = ram || s.contains(QStringLiteral("working memory"));
     CHECK(ram);
+}
+
+// THE 2.1.0 TABLES THROUGH A SEND AND A GET: the message options (table 18) and
+// the PID controllers (table 19) written, read back to verify before the save,
+// and read by a Get, by a unit that takes a plan; then folded back into the
+// section and the rows they came from. Each was mapped, and each run by the
+// unit's engine in its own test, while the transfer itself went untested: a
+// Send that dropped either table's writes, or a Get that put its records in
+// the other's, passed every test (found by mutation, round 2).
+static void testGatewayTablesSendAndGet()
+{
+    DeviceCapacity cap = planTarget();
+    cap.label = QStringLiteral("a CAN Triple 2.0 on 2.1.0");
+    cap.canFeatures |= CAPACITY_CAN_TX_MODES;
+    cap.tables.resize(DEVICE_TABLE_COUNT);
+    cap.tables[int(DeviceTable::TableDefs)] = TableCapacity{16, int(sizeof(TableDef))};
+    cap.tables[int(DeviceTable::TableData)] = TableCapacity{64, int(sizeof(TableChunk))};
+    cap.tables[int(DeviceTable::MsgOptions)] = TableCapacity{64, int(sizeof(MessageOptionConfig))};
+    cap.tables[int(DeviceTable::Pid)] = TableCapacity{16, int(sizeof(PidConfig))};
+    cap.plan.ceiling.resize(DEVICE_TABLE_COUNT);
+    cap.plan.ceiling[int(DeviceTable::TableDefs)] = 4095;
+    cap.plan.ceiling[int(DeviceTable::TableData)] = 65535;
+    cap.plan.ceiling[int(DeviceTable::MsgOptions)] = 4095;
+    cap.plan.ceiling[int(DeviceTable::Pid)] = 4095;
+    RT_REQUIRE(cap.pidControllers() && cap.txModes());
+
+    Configuration cfg;
+    cfg.setCapacity(cap);
+    for (int b = 0; b < 2; ++b) {
+        cfg.bus[b].enabled = true;
+        cfg.bus[b].rateKbps = 500;
+    }
+    for (const char *name : {"Boost", "Boost Target", "Wastegate Duty", "Fan Duty"}) {
+        Channel ch;
+        ch.name = QString::fromLatin1(name);
+        ch.dataType = QStringLiteral("u16");
+        ch.userDefined = true;
+        cfg.catalog().addOrUpdateUserChannel(ch);
+    }
+    const auto row = [](const char *channel, int start, int bits) {
+        CommsChannelRow r;
+        r.channelName = QString::fromLatin1(channel);
+        r.startBit = start;
+        r.bitLength = bits;
+        return r;
+    };
+    CommsSection engine;
+    engine.name = QStringLiteral("Engine");
+    engine.device = SectionDevice::ReceiveMessage;
+    engine.alignment = SectionAlignment::WordSwap; // Intel
+    engine.baseAddress = 0x100;
+    engine.messageLengthBytes = 8;
+    engine.rows << row("Boost", 0, 16) << row("Boost Target", 16, 16);
+    cfg.bus[0].sections << engine;
+    CommsSection status;
+    status.name = QStringLiteral("Status");
+    status.device = SectionDevice::TransmitMessage;
+    status.alignment = SectionAlignment::WordSwap;
+    status.baseAddress = 0x220;
+    status.messageLengthBytes = 4;
+    status.transmitRateHz = 10;
+    status.txMode = CommsSection::TxMode::OnChange;
+    status.txHeartbeat = false;
+    status.rows << row("Wastegate Duty", 0, 16) << row("Fan Duty", 16, 16);
+    cfg.bus[1].sections << status;
+    PidRow boost;
+    boost.outputChannel = QStringLiteral("Wastegate Duty");
+    boost.measureChannel = QStringLiteral("Boost");
+    boost.setpointValue = 50;
+    boost.kp = 0.5;
+    boost.ki = 1.0;
+    boost.outMin = 0;
+    boost.outMax = 100;
+    PidRow fan = boost;
+    fan.outputChannel = QStringLiteral("Fan Duty");
+    fan.setpointIsChannel = true;
+    fan.setpointChannel = QStringLiteral("Boost Target");
+    fan.kp = -2;
+    fan.ki = -0.25;
+    fan.iMin = -20;
+    fan.iMax = 20;
+    fan.derivativeFilter = 0.0625;
+    fan.derivativeOnError = true;
+    fan.deadband = 0.5;
+    cfg.pidRows << boost << fan;
+
+    const MappingResult mr = mapToDevice(cfg);
+    for (const QString &e : mr.errors)
+        std::printf("      mapping: %s\n", qPrintable(e));
+    RT_REQUIRE(mr.ok() && mr.tables.pid.size() == 2 && mr.tables.msgOptions.size() == 1);
+
+    PlanUnit unit;
+    unit.report = cap;
+    QList<quint8> asked;
+    FakeDeviceLink link([&unit, &asked](quint8 c, const QByteArray &p) {
+        asked.append(c);
+        return unit.answer(c, p);
+    });
+    const DeviceTables sent = tablesForUnit(mr.tables, cap);
+    QString error;
+    CHECK(runLabelTransfer(ConfigTransfer::send(&link, sent, /*verify=*/true, {},
+                                                /*saveToFlash=*/true),
+                           &error));
+    if (!error.isEmpty())
+        std::printf("      send: %s\n", qPrintable(error));
+    const auto bytesOf = [](const auto &records) {
+        return QByteArray(reinterpret_cast<const char *>(records.constData()),
+                          int(records.size() * qsizetype(sizeof(records[0]))));
+    };
+    CHECK(unit.tables.value(CMD_WRITE_PID_CFG) == bytesOf(sent.pid));
+    CHECK(unit.tables.value(CMD_WRITE_MSG_OPTIONS) == bytesOf(sent.msgOptions));
+    // Each read back after its writes, to verify, before the save.
+    const qsizetype save = asked.lastIndexOf(CMD_SAVE_TO_FLASH);
+    for (const quint8 write : {CMD_WRITE_PID_CFG, CMD_WRITE_MSG_OPTIONS}) {
+        const qsizetype verify = asked.indexOf(quint8(write + 1));
+        CHECK(asked.contains(write) && verify > asked.lastIndexOf(write) && verify < save);
+    }
+
+    DeviceTables got;
+    CHECK(runLabelTransfer(ConfigTransfer::get(&link, nullptr, cap), &error, &got));
+    if (!error.isEmpty())
+        std::printf("      get: %s\n", qPrintable(error));
+    CHECK(bytesOf(got.pid) == bytesOf(sent.pid));
+    CHECK(bytesOf(got.msgOptions) == bytesOf(sent.msgOptions));
+    Configuration back;
+    back.setCapacity(cap);
+    mapFromDevice(got, back);
+    RT_REQUIRE(back.pidRows.size() == 2);
+    for (int i = 0; i < 2; ++i)
+        CHECK(back.pidRows[i].toJson() == cfg.pidRows[i].toJson());
+    bool onChange = false;
+    for (const CommsSection &s : back.bus[1].sections)
+        onChange = onChange
+                   || (s.baseAddress == 0x220 && s.txMode == CommsSection::TxMode::OnChange
+                       && !s.txHeartbeat);
+    CHECK(onChange);
 }
 
 // COMPOUND IDENTIFIERS OF 32 BITS (Mitch, 2026-10-10: "Byte 0 & 0xF0, byte 1 &
@@ -6553,7 +6712,7 @@ static void testLookupTables()
         t1.xSites.append(k * 10);
         t1.outputs.append(k * 100);
     }
-    cfg.table2x16Rows.append(t1);
+    cfg.tables.append(LookupTable::fromTable2x16(t1));
 
     // The 8x8 that replaced the 4x4: 64 cells, row-major over the X width.
     // cell(x, y) = x + 10*y, so every cell names itself and a transposed or
@@ -6571,7 +6730,7 @@ static void testLookupTables()
     for (int y = 0; y < TABLE_8X8_SITES; ++y)
         for (int x = 0; x < TABLE_8X8_SITES; ++x)
             t2.outputs.append(x + 10 * y);
-    cfg.table8x8Rows.append(t2);
+    cfg.tables.append(LookupTable::fromTable8x8(t2));
 
     // ---- map to device ----
     const MappingResult mr = mapToDevice(cfg);
@@ -6619,25 +6778,30 @@ static void testLookupTables()
     // ---- reconstruct from device ----
     Configuration back;
     mapFromDevice(mr.tables, back);
-    CHECK(back.table2x16Rows.size() == 1);
-    CHECK(back.table8x8Rows.size() == 1);
-    if (back.table2x16Rows.size() == 1) {
-        const Table2x16Row &t = back.table2x16Rows[0];
+    // The 2x16 and the 8x8 come back as one list, the 1-axis table first.
+    CHECK(back.tables.size() == 2);
+    if (back.tables.size() == 2) {
+        const LookupTable &t = back.tables[0];
+        CHECK(t.axes == 1);
         CHECK(t.outputChannel == QStringLiteral("Duty"));
-        CHECK(t.xChannel == QStringLiteral("AxisX"));
-        CHECK(!t.xInterp);
-        CHECK(qFuzzyCompare(t.outputs.value(3), 300.0));
+        CHECK(t.x.channel == QStringLiteral("AxisX"));
+        CHECK(!t.x.interp);
+        CHECK(qFuzzyCompare(t.values.value(3), 300.0));
+        // AxisX is a u16 of no decimals and every site is a whole number:
+        // the axis is put on Default.
+        CHECK(t.x.channelType);
     }
-    if (back.table8x8Rows.size() == 1) {
-        const Table8x8Row &t = back.table8x8Rows[0];
-        CHECK(t.xChannel == QStringLiteral("AxisX"));
-        CHECK(t.yChannel == QStringLiteral("AxisY"));
-        CHECK(t.xInterp);
-        CHECK(!t.yInterp);
-        CHECK(t.xSites.size() == TABLE_8X8_SITES);
-        CHECK(t.ySites.size() == TABLE_8X8_SITES);
-        CHECK(t.outputs.size() == TABLE_8X8_SITES * TABLE_8X8_SITES);
-        CHECK(qFuzzyCompare(t.outputs.value(7 * TABLE_8X8_SITES + 7), 77.0));
+    if (back.tables.size() == 2) {
+        const LookupTable &t = back.tables[1];
+        CHECK(t.axes == 2);
+        CHECK(t.x.channel == QStringLiteral("AxisX"));
+        CHECK(t.y.channel == QStringLiteral("AxisY"));
+        CHECK(t.x.interp);
+        CHECK(!t.y.interp);
+        CHECK(t.x.sites.size() == TABLE_8X8_SITES);
+        CHECK(t.y.sites.size() == TABLE_8X8_SITES);
+        CHECK(t.values.size() == TABLE_8X8_SITES * TABLE_8X8_SITES);
+        CHECK(qFuzzyCompare(t.values.value(7 * TABLE_8X8_SITES + 7), 77.0));
     }
 
     // ---- map -> unmap -> map is byte-identical on BOTH 8x8 records ----
@@ -6688,7 +6852,7 @@ static void testLookupTables()
     tb.xChannel = QStringLiteral("NoSuchChannel");
     tb.xSites = {1.0, 2.0}; // non-empty so the axis check runs
     tb.outputs = {10.0, 20.0};
-    bad.table2x16Rows.append(tb);
+    bad.tables.append(LookupTable::fromTable2x16(tb));
     bool sawUngenerated = false;
     for (const ValidationIssue &vi : validateConfiguration(bad)) {
         if (vi.severity == ValidationIssue::Info && vi.message.contains("has no generator"))
@@ -6703,11 +6867,11 @@ static void testLookupTables()
     noAxis.outputChannel = QStringLiteral("Z");
     noAxis.xSites = {1.0, 2.0};
     noAxis.outputs = {10.0, 20.0};
-    blankAxis.table2x16Rows.append(noAxis);
+    blankAxis.tables.append(LookupTable::fromTable2x16(noAxis));
     bool sawBlankAxis = false;
     for (const ValidationIssue &vi : validateConfiguration(blankAxis))
         if (vi.severity == ValidationIssue::Error
-            && vi.message.contains(QStringLiteral("no input axis channel selected")))
+            && vi.message.contains(QStringLiteral("no X axis channel selected")))
             sawBlankAxis = true;
     CHECK(sawBlankAxis);
 
@@ -6716,18 +6880,18 @@ static void testLookupTables()
     Table2x16Row rt;
     rt.outputChannel = QStringLiteral("Out");
     rt.xChannel = QStringLiteral("RPM");
-    rn.table2x16Rows.append(rt);
+    rn.tables.append(LookupTable::fromTable2x16(rt));
     Table8x8Row rt8;
     rt8.outputChannel = QStringLiteral("Out8");
     rt8.xChannel = QStringLiteral("RPM");
     rt8.yChannel = QStringLiteral("TPS");
-    rn.table8x8Rows.append(rt8);
+    rn.tables.append(LookupTable::fromTable8x8(rt8));
     rn.renameChannelReferences(QStringLiteral("RPM"), QStringLiteral("EngineSpeed"));
-    CHECK(rn.table2x16Rows[0].xChannel == QStringLiteral("EngineSpeed"));
-    CHECK(rn.table8x8Rows[0].xChannel == QStringLiteral("EngineSpeed"));
-    CHECK(rn.table8x8Rows[0].yChannel == QStringLiteral("TPS")); // untouched
+    CHECK(rn.tables[0].x.channel == QStringLiteral("EngineSpeed"));
+    CHECK(rn.tables[1].x.channel == QStringLiteral("EngineSpeed"));
+    CHECK(rn.tables[1].y.channel == QStringLiteral("TPS")); // untouched
     rn.renameChannelReferences(QStringLiteral("Out"), QStringLiteral("Duty"));
-    CHECK(rn.table2x16Rows[0].outputChannel == QStringLiteral("Duty"));
+    CHECK(rn.tables[0].outputChannel == QStringLiteral("Duty"));
 
     // ---- partial table: only 3 populated sites survive map + reconstruct ----
     Configuration part;
@@ -6740,7 +6904,7 @@ static void testLookupTables()
     pt.xChannel = QStringLiteral("PX");
     pt.xSites = {10.0, 20.0, 30.0}; // 3 of 16
     pt.outputs = {1.0, 2.0, 3.0};
-    part.table2x16Rows.append(pt);
+    part.tables.append(LookupTable::fromTable2x16(pt));
     const MappingResult pmr = mapToDevice(part);
     CHECK(pmr.ok());
     CHECK(pmr.tables.tables2x16Def.size() == 1);
@@ -6754,10 +6918,10 @@ static void testLookupTables()
     }
     Configuration pback;
     mapFromDevice(pmr.tables, pback);
-    CHECK(pback.table2x16Rows.size() == 1);
-    if (pback.table2x16Rows.size() == 1) {
-        CHECK(pback.table2x16Rows[0].xSites.size() == 3);
-        CHECK(pback.table2x16Rows[0].outputs.size() == 3);
+    CHECK(pback.tables.size() == 1);
+    if (pback.tables.size() == 1) {
+        CHECK(pback.tables[0].x.sites.size() == 3);
+        CHECK(pback.tables[0].values.size() == 3);
     }
 
     // A partial 8x8 (2 X sites, 3 Y sites) keeps its 2x3 grid row-major. The
@@ -6780,7 +6944,7 @@ static void testLookupTables()
     qt.xSites = {1.0, 2.0};         // 2 X sites
     qt.ySites = {10.0, 20.0, 30.0}; // 3 Y sites
     qt.outputs = {1, 2, 3, 4, 5, 6}; // row-major over X width 2: [y*2 + x]
-    part8.table8x8Rows.append(qt);
+    part8.tables.append(LookupTable::fromTable8x8(qt));
     const MappingResult qmr = mapToDevice(part8);
     CHECK(qmr.ok());
     CHECK(qmr.tables.tables8x8Def.size() == 1);
@@ -6802,12 +6966,12 @@ static void testLookupTables()
     }
     Configuration q8back;
     mapFromDevice(qmr.tables, q8back);
-    CHECK(q8back.table8x8Rows.size() == 1);
-    if (q8back.table8x8Rows.size() == 1) {
-        CHECK(q8back.table8x8Rows[0].xSites.size() == 2);
-        CHECK(q8back.table8x8Rows[0].ySites.size() == 3);
-        CHECK(q8back.table8x8Rows[0].outputs.size() == 6); // packed back to 2x3
-        CHECK(qFuzzyCompare(q8back.table8x8Rows[0].outputs.value(5), 6.0)); // [y=2*2 + x=1]
+    CHECK(q8back.tables.size() == 1);
+    if (q8back.tables.size() == 1) {
+        CHECK(q8back.tables[0].x.sites.size() == 2);
+        CHECK(q8back.tables[0].y.sites.size() == 3);
+        CHECK(q8back.tables[0].values.size() == 6); // packed back to 2x3
+        CHECK(qFuzzyCompare(q8back.tables[0].values.value(5), 6.0)); // [y=2*2 + x=1]
     }
 
     // ---- one 8x8 too many is an error, not a silent truncation. Worth its own
@@ -6829,7 +6993,7 @@ static void testLookupTables()
             g.xSites = {1.0, 2.0};
             g.ySites = {1.0, 2.0};
             g.outputs = {1, 2, 3, 4};
-            crowded.table8x8Rows.append(g);
+            crowded.tables.append(LookupTable::fromTable8x8(g));
         }
         const MappingResult cmr = mapToDevice(crowded);
         CHECK(!cmr.ok());
@@ -6843,7 +7007,7 @@ static void testLookupTables()
     Table2x16Row et;
     et.outputChannel = QStringLiteral("EmptyOut");
     et.xChannel = QStringLiteral("SomeCh"); // no sites -> generates nothing
-    emptyTab.table2x16Rows.append(et);
+    emptyTab.tables.append(LookupTable::fromTable2x16(et));
     CHECK(!emptyTab.generatedChannelNames().contains(QStringLiteral("EmptyOut"),
                                                      Qt::CaseInsensitive));
     MathRow em;
@@ -6953,7 +7117,7 @@ static void testChannelReferenceVsWrite()
     tab.xChannel = rpm;
     tab.xSites = {0.0, 1000.0, 7000.0};
     tab.outputs = {0.0, 1.0, 2.0};
-    cfg.table2x16Rows.append(tab);
+    cfg.tables.append(LookupTable::fromTable2x16(tab));
 
     IntegratorRow itg;
     itg.outputChannel = QStringLiteral("Rev Total");
@@ -7048,7 +7212,7 @@ static void testChannelReferenceVsWrite()
     dt.xChannel = QStringLiteral("Load");
     dt.xSites = {0.0, 100.0};
     dt.outputs = {0.0, 100.0};
-    dup.table2x16Rows.append(dt);
+    dup.tables.append(LookupTable::fromTable2x16(dt));
     MathRow dm;
     dm.aIsChannel = false;
     dm.bIsChannel = false;
@@ -7057,7 +7221,7 @@ static void testChannelReferenceVsWrite()
     bool sawTableClash = false;
     for (const ValidationIssue &vi : validateConfiguration(dup))
         if (vi.severity == ValidationIssue::Warning
-            && vi.message.contains(QStringLiteral("Table 2x16 1"))
+            && vi.message.contains(QStringLiteral("Table 1"))
             && vi.message.contains(QStringLiteral("Math 1")))
             sawTableClash = true;
     CHECK(sawTableClash);
@@ -8393,7 +8557,7 @@ static QByteArray minimalScriptImage()
     h.entry_tick = 0;
     h.entry_rx = SCRIPT_NO_ENTRY;
     h.entry_tx = SCRIPT_NO_ENTRY;
-    h.reserved = 0;
+    h.links = 0;
     h.code_crc32 = script_crc32(image.constData() + sizeof(ScriptHeader), h.code_bytes);
     std::memcpy(image.data(), &h, sizeof(h));
 
@@ -9110,6 +9274,121 @@ static void testCounterMessageInputsAreValidated()
     CHECK(errorsFor(cfg, QStringLiteral("message")) == 0);
     for (const ValidationIssue &v : validateConfiguration(cfg))
         CHECK(!v.message.contains(QStringLiteral("neither an Up nor a Down")));
+}
+
+// A CAN Triple (1.x), and a 2.0 before 2.0.3, read a timer's message triggers
+// on the 10 ms pass alone, after each frame has spent its event, and step a
+// counter on an event only when its previous evaluation saw none: a Message
+// Received trigger never fires there, and back-to-back frames count once. That
+// firmware is frozen, so validation says so, on those targets alone and of the
+// inputs a row reads (DeviceCapacity::actsOnEveryMessageEvent).
+static void testMessageEventsWarnOnOlderTargets()
+{
+    Configuration cfg;
+    cfg.bus[0].enabled = true;
+    cfg.bus[1].enabled = true;
+    for (const char *n : {"Since Frame", "Until Sent", "Frames", "Changes", "Gear", "Run"}) {
+        Channel ch;
+        ch.name = QString::fromLatin1(n);
+        ch.userDefined = true;
+        cfg.catalog().addOrUpdateUserChannel(ch);
+    }
+    CommsSection rx;
+    rx.name = QStringLiteral("Engine Data");
+    rx.device = SectionDevice::ReceiveMessage;
+    rx.baseAddress = 0x640;
+    rx.messageLengthBytes = 8;
+    cfg.bus[0].sections.append(rx);
+    CommsSection tx;
+    tx.name = QStringLiteral("Status Out");
+    tx.device = SectionDevice::TransmitMessage;
+    tx.baseAddress = 0x700;
+    tx.messageLengthBytes = 8;
+    cfg.bus[1].sections.append(tx);
+
+    TimerRow onRx; // starts on a received message
+    onRx.outputChannel = QStringLiteral("Since Frame");
+    onRx.startTerm.op = COND_OP_MSG_RX;
+    onRx.startTerm.aMessageBus = 1;
+    onRx.startTerm.aMessage = QStringLiteral("Engine Data");
+    cfg.timerRows.append(onRx);
+    TimerRow onTx; // runs from a channel, stops on a transmitted message
+    onTx.outputChannel = QStringLiteral("Until Sent");
+    onTx.startTerm.aChannel = QStringLiteral("Run");
+    onTx.startTerm.op = COND_OP_NEQ;
+    onTx.stopTerm.op = COND_OP_MSG_TX;
+    onTx.stopTerm.aMessageBus = 2;
+    onTx.stopTerm.aMessage = QStringLiteral("Status Out");
+    cfg.timerRows.append(onTx);
+
+    CounterRow frames; // up on a received message, down on a transmitted one
+    frames.outputChannel = QStringLiteral("Frames");
+    frames.mode = int(COUNTER_MODE_UPDOWN);
+    frames.upSource.kind = int(COUNTER_SRC_MSG_RX);
+    frames.upSource.messageBus = 1;
+    frames.upSource.message = QStringLiteral("Engine Data");
+    frames.downSource.kind = int(COUNTER_SRC_MSG_TX);
+    frames.downSource.messageBus = 2;
+    frames.downSource.message = QStringLiteral("Status Out");
+    cfg.counterRows.append(frames);
+    // A Follow counter with an Up left over from Up/Down, and an Enable on a
+    // frame: neither is a count, so neither is warned about.
+    CounterRow follow;
+    follow.outputChannel = QStringLiteral("Changes");
+    follow.mode = int(COUNTER_MODE_FOLLOW);
+    follow.followChannel = QStringLiteral("Gear");
+    follow.upSource = frames.upSource;
+    follow.enableSource = frames.upSource;
+    cfg.counterRows.append(follow);
+
+    const auto warned = [](const Configuration &doc, const QString &where, const QString &needle) {
+        int n = 0;
+        for (const ValidationIssue &v : validateConfiguration(doc))
+            if (v.severity == ValidationIssue::Warning && v.location == where
+                && v.message.contains(needle))
+                ++n;
+        return n;
+    };
+
+    // The original CAN Triple: a document's built-in target.
+    CHECK(!cfg.capacity().actsOnEveryMessageEvent());
+    CHECK(warned(cfg, QStringLiteral("Timer 1"),
+                 QStringLiteral("start: CAN 1 'Engine Data' received never fires on a CAN "
+                                "Triple, which"))
+          == 1);
+    CHECK(warned(cfg, QStringLiteral("Timer 2"),
+                 QStringLiteral("stop: CAN 2 'Status Out' transmitted fires on a CAN Triple "
+                                "only when"))
+          == 1);
+    CHECK(warned(cfg, QStringLiteral("Timer 2"), QStringLiteral("start:")) == 0); // a channel
+    CHECK(warned(cfg, QStringLiteral("Counter 1"),
+                 QStringLiteral("up: on a CAN Triple, frames of CAN 1 'Engine Data'"))
+          == 1);
+    CHECK(warned(cfg, QStringLiteral("Counter 1"),
+                 QStringLiteral("down: on a CAN Triple, transmissions of CAN 2 'Status Out'"))
+          == 1);
+    CHECK(warned(cfg, QStringLiteral("Counter 2"), QStringLiteral("Engine Data")) == 0);
+
+    // An inactive row says nothing.
+    cfg.timerRows[0].active = false;
+    CHECK(warned(cfg, QStringLiteral("Timer 1"), QStringLiteral("never fires")) == 0);
+    cfg.timerRows[0].active = true;
+
+    // A CAN Triple 2.0 before 2.0.3 (its names in the label store, no plan)
+    // does the same, and is named for what it is.
+    cfg.setCapacity(labelStoreTarget());
+    CHECK(warned(cfg, QStringLiteral("Timer 1"),
+                 QStringLiteral("never fires on a CAN Triple 2.0 before firmware 2.0.3,"))
+          == 1);
+    CHECK(warned(cfg, QStringLiteral("Counter 1"),
+                 QStringLiteral("up: on a CAN Triple 2.0 before firmware 2.0.3,"))
+          == 1);
+
+    // From 2.0.3, which came with the plan, every event counts: nothing to say.
+    cfg.setCapacity(planTarget());
+    CHECK(cfg.capacity().actsOnEveryMessageEvent());
+    for (const char *row : {"Timer 1", "Timer 2", "Counter 1", "Counter 2"})
+        CHECK(warned(cfg, QString::fromLatin1(row), QStringLiteral("10 ms")) == 0);
 }
 
 static void testQualifyMaskDropsMessageComparisonsAtTheMapper()
@@ -10293,6 +10572,9 @@ static void testDeviceLinkReadCommands()
         // The 2.0's UDS requests (store v23), listed in the edit that added the
         // command. The first test run still caught it absent from device_link.cpp.
         CMD_READ_UDS_CFG,
+        // The 2.0's lookup tables of any shape (store v25), in the edit that
+        // added them.
+        CMD_READ_TABLE_DEF, CMD_READ_TABLE_DATA,
         // The OTP manufacturing record. Listed here in the same edit that added
         // the command — the entries above it were each added after a bench
         // session that started with "the device answers instantly and the GUI
@@ -10315,6 +10597,14 @@ static void testDeviceLinkReadCommands()
         // The CAN Triple 2.0's USB mode (firmware 2.0.10), in the edit that added
         // the Manager's side of it.
         CMD_GET_USB_MODE,
+        // Firmware 2.1.0: the message options — the EIGHTH, absent from
+        // device_link.cpp until the event log's edit found it, because the
+        // structural check below asked a CAN Triple's plan alone — and the
+        // event log, listed with its command.
+        CMD_READ_MSG_OPTIONS,
+        CMD_READ_EVENT_LOG,
+        // And the PID controllers (2.1.0), in the edit that added the command.
+        CMD_READ_PID_CFG,
     };
     for (quint8 cmd : reads)
         CHECK(DeviceLink::isReadResponse(cmd));
@@ -10334,6 +10624,8 @@ static void testDeviceLinkReadCommands()
         CMD_STAGE_PLAN,
         // A change of USB device is answered with an ACK, and then the port goes.
         CMD_SET_USB_MODE,
+        // The 2.1.0 tables' and log's writes and clear: ACKs.
+        CMD_WRITE_MSG_OPTIONS, CMD_CLEAR_EVENT_LOG, CMD_WRITE_PID_CFG,
     };
     for (quint8 cmd : nonReads)
         CHECK(!DeviceLink::isReadResponse(cmd));
@@ -10373,7 +10665,7 @@ static void testDeviceLinkReadCommands()
                        CMD_READ_CONFIG_VERSION, CMD_READ_CAN_SETUP, CMD_READ_DEVICE_CHANNELS,
                        CMD_GET_DEVICE_INFO, CMD_GET_CAPACITY, CMD_GET_HARDWARE,
                        CMD_READ_DEVICE_CHANNELS_EXT, CMD_READ_DEVICE_SETTINGS, CMD_GET_USAGE,
-                       CMD_GET_USB_MODE}) {
+                       CMD_GET_USB_MODE, CMD_READ_EVENT_LOG}) {
         CHECK(DeviceLink::isReadResponse(cmd));
         CHECK(!DeviceLink::echoesRequestRange(cmd));
     }
@@ -10383,7 +10675,8 @@ static void testDeviceLinkReadCommands()
                        CMD_READ_CONST_CFG, CMD_READ_RELAY_CFG, CMD_READ_TABLE2X16_DEF,
                        CMD_READ_TABLE2X16_OUT, CMD_READ_TABLE8X8_DEF, CMD_READ_TABLE8X8_ROW,
                        CMD_READ_INTEG_CFG, CMD_READ_CRC8_CFG, CMD_READ_UDS_CFG, CMD_READ_LABELS,
-                       CMD_READ_PROJECT}) {
+                       CMD_READ_PROJECT, CMD_READ_TABLE_DEF, CMD_READ_TABLE_DATA,
+                       CMD_READ_MSG_OPTIONS, CMD_READ_PID_CFG}) {
         CHECK(DeviceLink::isReadResponse(cmd));
         CHECK(DeviceLink::echoesRequestRange(cmd));
     }
@@ -10400,6 +10693,42 @@ static void testDeviceLinkReadCommands()
     // "the seventh time" must mean: a red test, not a bench session.
     CHECK(ConfigTransfer::planClassificationFaultForTest(false).isEmpty());
     CHECK(ConfigTransfer::planClassificationFaultForTest(true).isEmpty());
+    // And a CAN Triple 2.0's plans with every table it has, to the message
+    // options (store v26): a check run for a CAN Triple alone never asked for
+    // the 2.0's own tables, which is how their reads could ship unclassified.
+    {
+        DeviceCapacity v2 = planTarget();
+        v2.canFeatures |= CAPACITY_CAN_TX_MODES | CAPACITY_CAN_RX_ID_MASK;
+        v2.tables.resize(DEVICE_TABLE_COUNT);
+        v2.tables[int(DeviceTable::TableDefs)] = TableCapacity{16, int(sizeof(TableDef))};
+        v2.tables[int(DeviceTable::TableData)] = TableCapacity{64, int(sizeof(TableChunk))};
+        v2.tables[int(DeviceTable::MsgOptions)] = TableCapacity{64, int(sizeof(MessageOptionConfig))};
+        v2.tables[int(DeviceTable::Pid)] = TableCapacity{16, int(sizeof(PidConfig))};
+        // The plan's ceilings past the sixteen, as a 2.1.0 report has them.
+        v2.plan.ceiling.resize(DEVICE_TABLE_COUNT);
+        v2.plan.ceiling[int(DeviceTable::TableDefs)] = 4095;
+        v2.plan.ceiling[int(DeviceTable::TableData)] = 65535;
+        v2.plan.ceiling[int(DeviceTable::MsgOptions)] = 4095;
+        v2.plan.ceiling[int(DeviceTable::Pid)] = 4095;
+        const QString send = ConfigTransfer::planClassificationFaultForTest(false, v2);
+        const QString get = ConfigTransfer::planClassificationFaultForTest(true, v2);
+        if (!send.isEmpty() || !get.isEmpty())
+            std::printf("  2.0 plan: %s | %s\n", qPrintable(send), qPrintable(get));
+        CHECK(send.isEmpty() && get.isEmpty());
+        // A unit that takes a plan has its tables' reads planned from its usage
+        // reply at run time (and checked again then); one that does not reads
+        // every table by its capacity, so its Get plan shows them here.
+        DeviceCapacity unplanned = v2;
+        unplanned.plan.flags = 0;
+        CHECK(!unplanned.plansTables()
+              && ConfigTransfer::planClassificationFaultForTest(true, unplanned).isEmpty());
+        bool readsOptions = false, readsPid = false;
+        for (const auto &step : ConfigTransfer::planGetRequestsForTest(unplanned)) {
+            readsOptions = readsOptions || step.first == CMD_READ_MSG_OPTIONS;
+            readsPid = readsPid || step.first == CMD_READ_PID_CFG;
+        }
+        CHECK(readsOptions && readsPid);
+    }
 }
 
 // Configuration::buildLiveView — what the channel pickers judge "is this
@@ -10453,6 +10782,12 @@ static void testDeviceChannelsAlwaysMapped()
         const quint16 slot = id < DEVCH_COUNT
                                  ? mapped.tables.deviceChannels.signal_idx[id]
                                  : mapped.tables.deviceChannelsExt.signal_idx[id - DEVCH_EXT_BASE];
+        // This is a CAN Triple configuration: the CAN Triple 2.0's own ones,
+        // which nothing here reads, are not sent (test_x1_device_channels).
+        if (dev.canTriple2Only) {
+            CHECK(slot == SIG_MSG_NONE);
+            continue;
+        }
         CHECK(slot < MAX_SIGNALS);
         CHECK(!seenSlots.contains(int(slot)));
         seenSlots.insert(int(slot));
@@ -10462,14 +10797,14 @@ static void testDeviceChannelsAlwaysMapped()
         CHECK(mapped.signalToChannel.value(int(slot)).compare(
                   dev.name, Qt::CaseInsensitive) == 0);
     }
-    CHECK(seenSlots.size() == DEVCH_TOTAL);
+    CHECK(seenSlots.size() == DEVCH_SUPPLY);
     // Mapped is not READ: the document names none of them, and that is the
     // fact a sealed package goes by (package_builder.cpp).
     CHECK(!mapped.readsExtendedDeviceChannels);
 
     // The document's own channel is still there and still first — device
     // channels are appended, so nothing the document owns shifts.
-    CHECK(mapped.tables.signalConfigs.size() == 1 + DEVCH_TOTAL);
+    CHECK(mapped.tables.signalConfigs.size() == 1 + DEVCH_SUPPLY);
     CHECK(mapped.channelToSignal.value(QStringLiteral("coolant temp"), -1) == 0);
 
     // Referencing one must not allocate a SECOND slot for it: signalFor()
@@ -10515,10 +10850,28 @@ static void testTxDroppedChannels()
 {
     CHECK(DEVCH_EXT_BASE == DEVCH_COUNT);
     CHECK(DEVCH_TX_DROPPED_BASE == DEVCH_EXT_BASE);
-    // The Tx Dropped block, then the supply block (CAN Triple 2.0).
+    // The Tx Dropped block, then the supply block (CAN Triple 2.0), then the
+    // vehicle sleep block and Device Script Running (2.1.0).
     CHECK(DEVCH_SUPPLY == DEVCH_TX_DROPPED_BASE + DEVCH_BUS_COUNT);
-    CHECK(DEVCH_EXT_COUNT == DEVCH_BUS_COUNT + 4);
+    CHECK(DEVCH_ASLEEP == DEVCH_SUPPLY + 4);
+    CHECK(DEVCH_BUS_IDLE_BASE == DEVCH_ASLEEP + 1);
+    CHECK(DEVCH_SCRIPT_RUNNING == DEVCH_BUS_IDLE_BASE + DEVCH_BUS_COUNT);
+    CHECK(DEVCH_EXT_COUNT == DEVCH_BUS_COUNT + 4 + 1 + DEVCH_BUS_COUNT + 1);
     CHECK(DEVCH_TOTAL == DEVCH_COUNT + DEVCH_EXT_COUNT);
+    {
+        const Channel asleep = ChannelCatalog::deviceChannelById(DEVCH_ASLEEP);
+        CHECK(asleep.isValid() && asleep.name == QStringLiteral("Device Asleep"));
+        CHECK(asleep.dataType == QStringLiteral("boolean"));
+        const Channel running = ChannelCatalog::deviceChannelById(DEVCH_SCRIPT_RUNNING);
+        CHECK(running.isValid() && running.name == QStringLiteral("Device Script Running"));
+        CHECK(running.dataType == QStringLiteral("boolean"));
+        for (int bus0 = 0; bus0 < DEVCH_BUS_COUNT; ++bus0) {
+            const Channel idle = ChannelCatalog::deviceChannelById(DEVCH_BUS_IDLE_BASE + bus0);
+            CHECK(idle.isValid()
+                  && idle.name == QStringLiteral("Device CAN%1 Idle Time").arg(bus0 + 1));
+            CHECK(idle.dataType == QStringLiteral("u32") && idle.decimalPlaces == 2);
+        }
+    }
     {
         const struct {
             int id;
@@ -10578,10 +10931,16 @@ static void testTxDroppedChannels()
     CHECK(slot >= 0);
     CHECK(mapped.tables.deviceChannelsExt.signal_idx[DEVCH_TX_DROPPED_BASE + 1 - DEVCH_EXT_BASE]
           == quint16(slot));
-    // Its neighbours are mapped too (every device channel is), to their own
-    // slots, and none of the three appears in the header's list.
+    // Its neighbours are mapped too (every device channel of the CAN Triple
+    // is), to their own slots, and none of the three appears in the header's
+    // list. The CAN Triple 2.0's own ones after them are not sent in a CAN
+    // Triple configuration that does not read them.
     for (int i = 0; i < DEVCH_EXT_COUNT; ++i) {
         const quint16 s = mapped.tables.deviceChannelsExt.signal_idx[i];
+        if (DEVCH_EXT_BASE + i >= DEVCH_SUPPLY) {
+            CHECK(s == SIG_MSG_NONE);
+            continue;
+        }
         CHECK(s < MAX_SIGNALS);
         for (int h = 0; h < DEVCH_COUNT; ++h)
             CHECK(mapped.tables.deviceChannels.signal_idx[h] != s);
@@ -11383,6 +11742,7 @@ int main(int argc, char *argv[])
     testConfigNotes();
     testBrsPerMessage();
     testUdsRequest();
+    testGatewayTablesSendAndGet();
     testCompound32();
     testRetainedChannels();
     testUnitsAndValueNames();
@@ -11405,6 +11765,7 @@ int main(int argc, char *argv[])
     testRenamingAMessageRepointsWhatNamedIt();
     testCounterUnusedInputsStayDormant();
     testCounterMessageInputsAreValidated();
+    testMessageEventsWarnOnOlderTargets();
     testQualifyMaskDropsMessageComparisonsAtTheMapper();
     testConditionQualifierPersists();
     testRetainedScriptDocument();

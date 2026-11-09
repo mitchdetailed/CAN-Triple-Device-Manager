@@ -16,6 +16,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QMap>
+#include <QPointer>
 #include <QSet>
 
 #include "../model/channel.h"
@@ -33,6 +34,8 @@ class QTableWidgetItem;
 class QTimer;
 
 namespace ct {
+
+class LivePlotDialog;
 
 class MonitorChannelsDialog : public QDialog
 {
@@ -68,6 +71,9 @@ private:
     // also runs whenever an override is ticked or released, because a pinned
     // row is exempt from hiding.
     void onSelectChannels();
+    // Plot…: the live plot (live_plot_dialog.h), opened on the channels it
+    // plotted last, else the first of this grid's selection; raised when open.
+    void onPlot();
     // Whether the unit whose report this dialog holds publishes the named
     // channel; true for every channel when it holds none.
     bool unitPublishes(const QString &channelName) const;
@@ -96,6 +102,8 @@ private:
     QLabel *m_infoLabel;
     QPushButton *m_selectButton = nullptr;
     QPushButton *m_showAllButton = nullptr;
+    QPushButton *m_plotButton = nullptr;
+    QPointer<LivePlotDialog> m_plotDialog;
     QLabel *m_selectionLabel = nullptr;  // "Showing 13 of 240 channels"
     QStringList m_selection;             // chosen names in display order; empty = all
     QList<Channel> m_channels;           // every channel the grid maps, for the picker

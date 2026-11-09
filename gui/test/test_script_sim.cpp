@@ -30,6 +30,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <iterator>
 
 #include "../src/model/channel.h"
 #include "../src/model/config_file.h"
@@ -859,7 +861,7 @@ QByteArray imageAround(const QByteArray &code, quint16 numState, quint32 entryTi
     h.entry_tick = entryTick;
     h.entry_rx = SCRIPT_NO_ENTRY;
     h.entry_tx = SCRIPT_NO_ENTRY;
-    h.reserved = 0;
+    h.links = 0;
     QByteArray out(int(sizeof(h)), '\0');
     std::memcpy(out.data(), &h, sizeof(h));
     return out + code;
@@ -959,6 +961,295 @@ void testTheListingNamesEveryOpcode()
     }
 }
 
+// Bytecode version 2 (script_vm.h, FRAMES), hand-assembled the same way: two
+// links after the code, one of each frame opcode, and the listing's text for
+// them — the Lua each came from — and its line per link.
+void testTheListingNamesTheFrameOpcodes()
+{
+    QByteArray code;
+    code += oneInstruction(SCRIPT_OP_RXCOUNT, 1, 0, 0, 0);                                // 0
+    code += oneInstruction(SCRIPT_OP_RXBYTE, 2, 0, 1, 0);                                 // 1
+    code += oneInstruction(SCRIPT_OP_RXBITS, 3, 0, 0, SCRIPT_FIELD(0, 8, 7, 0));          // 2
+    code += oneInstruction(SCRIPT_OP_RXBITS, 3, 0, 0,
+                           SCRIPT_FIELD(0, 32, 16, SCRIPT_FIELD_MOTOROLA | SCRIPT_FIELD_SIGNED)); // 3
+    code += oneInstruction(SCRIPT_OP_RXID, 4, 0, 0, 0);                                   // 4
+    code += oneInstruction(SCRIPT_OP_RXLEN, 4, 0, 0, 0);                                  // 5
+    code += oneInstruction(SCRIPT_OP_RXPOP, 0, 0, 0, 0);                                  // 6
+    code += oneInstruction(SCRIPT_OP_RXLOST, 4, 0, 0, 0);                                 // 7
+    code += oneInstruction(SCRIPT_OP_TXBYTE, 0, 2, 1, 1);                                 // 8
+    code += oneInstruction(SCRIPT_OP_TXBITS, 0, 3, 0, SCRIPT_FIELD(1, 48, 16, SCRIPT_FIELD_MOTOROLA)); // 9
+    code += oneInstruction(SCRIPT_OP_TXSEND, 5, 0, 0, 1);                                 // 10
+    code += oneInstruction(SCRIPT_OP_TXCLEAR, 0, 0, 0, 1);                                // 11
+    code += oneInstruction(SCRIPT_OP_HALT, 0, 0, 0, 0);                                   // 12
+    ScriptLink links[2] = {};
+    links[0].msg = 3;
+    links[0].kind = SCRIPT_LINK_RX;
+    links[0].depth = 8;
+    links[0].bytes = 8;
+    links[1].msg = 5;
+    links[1].kind = SCRIPT_LINK_TX;
+    links[1].bytes = 8;
+    const QByteArray table(reinterpret_cast<const char *>(links), int(sizeof(links)));
+    ScriptHeader h{};
+    h.magic = SCRIPT_MAGIC;
+    h.version = SCRIPT_VERSION_FRAMES;
+    h.code_bytes = quint32(code.size());
+    h.entry_tick = 0;
+    h.entry_rx = SCRIPT_NO_ENTRY;
+    h.entry_tx = SCRIPT_NO_ENTRY;
+    h.links = 2;
+    const QByteArray body = code + table;
+    h.code_crc32 = script_crc32(body.constData(), quint32(body.size()));
+    QByteArray image(int(sizeof(h)), '\0');
+    std::memcpy(image.data(), &h, sizeof(h));
+    image += body;
+
+    QHash<quint16, QString> messages;
+    messages.insert(3, QStringLiteral("Keypad Status"));
+    const ScriptListing listing = disassembleScriptImage(image, {}, messages);
+    CHECK(listing.valid && listing.version == 2 && listing.lines.size() == 13);
+    const char *want[][2] = {
+        { "RXCOUNT", "r1 = count(L0)" },          { "RXBYTE", "r2 = byte(L0, r1)" },
+        { "RXBITS", "r3 = bits(L0, 8, 7)" },      { "RXBITS", "r3 = sbitsm(L0, 32, 16)" },
+        { "RXID", "r4 = id(L0)" },                { "RXLEN", "r4 = length(L0)" },
+        { "RXPOP", "pop(L0)" },                   { "RXLOST", "r4 = lost(L0)" },
+        { "TXBYTE", "setByte(L1, r1, r2)" },      { "TXBITS", "setBitsm(L1, 48, 16, r3)" },
+        { "TXSEND", "r5 = send(L1)" },            { "TXCLEAR", "clear(L1)" },
+        { "HALT", "" },
+    };
+    for (int i = 0; i < listing.lines.size() && i < 13; ++i) {
+        CHECK(listing.lines[i].mnemonic == QLatin1String(want[i][0]));
+        CHECK(listing.lines[i].operands == QLatin1String(want[i][1]));
+        if (listing.lines[i].operands != QLatin1String(want[i][1]))
+            std::printf("  line %d: %s\n", i, qPrintable(listing.lines[i].operands));
+        // Each line is charged what the model in force charges its opcode.
+        CHECK(listing.lines[i].cost == script_op_cost(quint8(code[i * int(SCRIPT_INSTR_SIZE)])));
+    }
+    CHECK(listing.links.size() == 2);
+    if (listing.links.size() == 2) {
+        CHECK(listing.links[0] == QLatin1String("L0  buffer of message 4 (Keypad Status): 8 frames of 8 bytes"));
+        CHECK(listing.links[1] == QLatin1String("L1  message 6 to send: 8 bytes"));
+    }
+    CHECK(scriptListingSummary(listing).contains(QLatin1String("Frame links (bytecode version 2)")));
+
+    // The same with version 1 is refused: its frame opcodes are none there.
+    h.version = 1;
+    std::memcpy(image.data(), &h, sizeof(h));
+    CHECK(!disassembleScriptImage(image).valid);
+}
+
+// The simulator runs a frames script as the unit would: frames pushed into a
+// buffer are read oldest first, a full buffer counts what it drops, sends are
+// recorded with the bytes the script set and capped a tick as the unit caps
+// them, and a reset empties every buffer.
+void testTheSimulatorRunsFrames()
+{
+    ScriptSymbols syms = symbols();
+    ScriptMessage rx, tx;
+    rx.name = QStringLiteral("Keypad Status");
+    rx.index = 0;
+    rx.canId = 0x123;
+    tx.name = QStringLiteral("Keypad Reply");
+    tx.index = 1;
+    tx.transmit = true;
+    tx.canId = 0x456;
+    syms.messages = { rx, tx };
+    syms.framesRefusal.clear();
+    syms.maxLinks = 16;
+    syms.maxDepth = 32;
+    syms.framePool = 8192;
+    const auto r = ScriptCompiler::compile(QStringLiteral(R"(
+        local keypad = buffer("Keypad Status", 4)
+        local reply = message("Keypad Reply")
+        function on_tick()
+            if count(keypad) > 0 then
+                setByte(reply, 0, byte(keypad, 0) + 1)
+                setSig("Out A", send(reply))
+                pop(keypad)
+            end
+            setSig("Fan Request", lost(keypad))
+        end
+    )"), syms);
+    CHECK(r.ok);
+    if (!r.ok) {
+        std::printf("  %s\n", qPrintable(r.error));
+        return;
+    }
+    ScriptSimulator sim;
+    CHECK(sim.load(r.image) == SCRIPT_OK);
+    CHECK(sim.linkCount() == 2 && sim.linkIsReceive(0) && !sim.linkIsReceive(1));
+    CHECK(!sim.pushFrame(1, 0x456, QByteArray(8, '\0'))); // a message to send holds nothing
+    for (int i = 0; i < 6; ++i)
+        CHECK(sim.pushFrame(0, 0x123, QByteArray(1, char(0x10 + i))));
+    CHECK(sim.framesHeld(0) == 4 && sim.framesLost(0) == 2);
+    auto t = sim.step(syms.signalIndex);
+    CHECK(t.fault == SCRIPT_FAULT_NONE && t.sent.size() == 1);
+    if (t.sent.size() == 1) {
+        CHECK(t.sent[0].message == 1 && t.sent[0].link == 1 && t.sent[0].data.size() == 8);
+        CHECK(quint8(t.sent[0].data[0]) == 0x13); // the oldest still held, 0x12, plus one
+    }
+    CHECK(t.held.size() == 2 && t.held[0] == 3 && t.held[1] == -1);
+    CHECK_NEAR(sim.signal(13), 1);
+    CHECK_NEAR(sim.signal(12), 2);
+    for (int i = 0; i < 3; ++i)
+        sim.step(syms.signalIndex);
+    CHECK(sim.framesHeld(0) == 0);
+    // A send queues as many frames as its message's compound identifiers, and
+    // a tick's sends SCRIPT_MAX_SENDS frames at most: one of nine is refused.
+    sim.setSendFrames({ { quint16(1), int(SCRIPT_MAX_SENDS) + 1 } });
+    sim.pushFrame(0, 0x123, QByteArray(1, char(0x20)));
+    t = sim.step(syms.signalIndex);
+    CHECK(t.sent.isEmpty());
+    CHECK_NEAR(sim.signal(13), 0);
+    sim.setSendFrames({ { quint16(1), int(SCRIPT_MAX_SENDS) } });
+    sim.pushFrame(0, 0x123, QByteArray(1, char(0x20)));
+    t = sim.step(syms.signalIndex);
+    CHECK(t.sent.size() == 1);
+    CHECK_NEAR(sim.signal(13), 1);
+    // Reset: the buffers empty, as a configuration load leaves them.
+    sim.pushFrame(0, 0x123, QByteArray(1, char(1)));
+    sim.reset();
+    CHECK(sim.framesHeld(0) == 0 && sim.framesLost(0) == 0);
+    t = sim.step(syms.signalIndex);
+    CHECK(t.sent.isEmpty());
+
+    // The message's own channels (here Fan Request, slot 12) are recorded with
+    // each send as they were at it: the unit packs them as it composes the
+    // frame, so a value the script sets after the send is not in that frame.
+    const auto packing = ScriptCompiler::compile(QStringLiteral(R"(
+        local keypad = buffer("Keypad Status", 4)
+        local reply = message("Keypad Reply")
+        function on_tick()
+            while count(keypad) > 0 do
+                setSig("Fan Request", byte(keypad, 0))
+                send(reply)
+                setSig("Fan Request", 99)
+                pop(keypad)
+            end
+        end
+    )"), syms);
+    CHECK(packing.ok);
+    if (!packing.ok)
+        return;
+    CHECK(sim.load(packing.image) == SCRIPT_OK);
+    sim.setSendFrames({});
+    sim.setPackedSlots({ { quint16(1), { quint16(12) } } });
+    sim.pushFrame(0, 0x123, QByteArray(1, char(5)));
+    sim.pushFrame(0, 0x123, QByteArray(1, char(7)));
+    t = sim.step(syms.signalIndex);
+    CHECK(t.sent.size() == 2);
+    if (t.sent.size() == 2) {
+        CHECK(t.sent[0].packed.size() == 1 && t.sent[0].packed.value(0) == 5.0f);
+        CHECK(t.sent[1].packed.size() == 1 && t.sent[1].packed.value(0) == 7.0f);
+    }
+    CHECK_NEAR(sim.signal(12), 99);
+    // A message given no channels records none.
+    sim.setPackedSlots({});
+    sim.pushFrame(0, 0x123, QByteArray(1, char(5)));
+    t = sim.step(syms.signalIndex);
+    CHECK(t.sent.size() == 1 && t.sent.value(0).packed.isEmpty());
+}
+
+// table() (bytecode version 3): the simulator reads the tables as the unit
+// holds them (setTables), by the unit's own arithmetic, so a reading between
+// sites, on one and past the ends is what the unit's would be; with none given
+// every table reads 0, as one the unit does not have; and the listing names
+// each table. Two tables of floats, laid out by hand as the mapper lays them.
+void testTheSimulatorReadsTables()
+{
+    // Torque Limit: X 1000, 2000, 4000 -> 100, 180, 320.5. Torque Request: X
+    // 1000, 3000, 5000 by Y 0, 50, 100, a row per Y site.
+    TableDef limit{};
+    limit.flags = TABLEFLAG_ACTIVE | TABLEFLAG_X_INTERP;
+    limit.x_count = 3;
+    limit.y_count = limit.z_count = 1;
+    limit.x_type = limit.value_type = TABLE_TYPE_F32;
+    limit.first_chunk = 0;
+    TableDef request = limit;
+    request.flags = TABLEFLAG_ACTIVE | TABLEFLAG_X_INTERP | TABLEFLAG_Y_INTERP | TABLEFLAG_Y_AXIS;
+    request.y_count = 3;
+    request.y_type = TABLE_TYPE_F32;
+    QVector<TableChunk> data;
+    const auto lay = [&data](TableDef &d, std::initializer_list<float> x, std::initializer_list<float> y,
+                             std::initializer_list<float> v) {
+        uint32_t xo = 0, yo = 0, zo = 0, vo = 0;
+        const uint32_t bytes = tableLayout(d, &xo, &yo, &zo, &vo);
+        const int chunks = int((bytes + TABLE_CHUNK_BYTES - 1) / TABLE_CHUNK_BYTES);
+        QByteArray block(chunks * int(TABLE_CHUNK_BYTES), '\0');
+        std::memcpy(block.data() + xo, std::data(x), x.size() * sizeof(float));
+        if (y.size())
+            std::memcpy(block.data() + yo, std::data(y), y.size() * sizeof(float));
+        std::memcpy(block.data() + vo, std::data(v), v.size() * sizeof(float));
+        d.first_chunk = quint16(data.size());
+        d.chunk_count = quint16(chunks);
+        for (int c = 0; c < chunks; ++c) {
+            TableChunk chunk{};
+            std::memcpy(chunk.bytes, block.constData() + c * TABLE_CHUNK_BYTES, TABLE_CHUNK_BYTES);
+            data.append(chunk);
+        }
+    };
+    lay(limit, {1000, 2000, 4000}, {}, {100, 180, 320.5f});
+    lay(request, {1000, 3000, 5000}, {0, 50, 100}, {0, 0, 0, 40, 120, 150, 90, 260, 330});
+
+    ScriptSymbols syms = symbols();
+    syms.tablesRefusal.clear();
+    syms.tables.insert(QStringLiteral("torque limit"), {QStringLiteral("Torque Limit"), 0, 1});
+    syms.tables.insert(QStringLiteral("torque request"), {QStringLiteral("Torque Request"), 1, 2});
+    syms.tables.insert(QStringLiteral("ghost"), {QStringLiteral("Ghost"), 7, 1}); // past the list
+    syms.tableDefs = {limit, request};
+    syms.tableData = data;
+    const auto r = ScriptCompiler::compile(QStringLiteral(R"(
+        function on_tick()
+            local rpm = sig("Engine RPM")
+            setSig("Out A", table("Torque Limit", rpm))
+            setSig("Fan Request", table("Torque Request", rpm, 50) + table("Ghost", rpm))
+        end
+    )"), syms);
+    CHECK(r.ok);
+    if (!r.ok) {
+        std::printf("  %s\n", qPrintable(r.error));
+        return;
+    }
+    ScriptHeader h{};
+    std::memcpy(&h, r.image.constData(), sizeof(h));
+    CHECK(h.version == SCRIPT_VERSION_TABLES);
+
+    ScriptSimulator sim;
+    CHECK(sim.load(r.image) == SCRIPT_OK);
+    sim.setTables(syms.tableDefs, syms.tableData);
+    const struct {
+        float rpm, limit, request;
+    } at[] = {
+        {3000, 250.25f, 120},  // between two sites; on one
+        {2500, 215.125f, 100}, // a quarter of the way; three quarters
+        {500, 100, 40},        // below the first
+        {9000, 320.5f, 150},   // past the last
+    };
+    for (const auto &p : at) {
+        sim.setSignal(10, p.rpm);
+        sim.step(syms.signalIndex);
+        CHECK(sim.signal(13) == p.limit);   // exact: the unit's arithmetic, to the bit
+        CHECK(sim.signal(12) == p.request); // and Ghost, a table the unit has not, reads 0
+    }
+    // No tables given: every table reads 0.
+    sim.setTables({}, {});
+    sim.step(syms.signalIndex);
+    CHECK(sim.signal(13) == 0.0f && sim.signal(12) == 0.0f);
+
+    // The listing names each table it reads.
+    QHash<quint16, QString> names;
+    for (const ScriptSymbols::Table &t : syms.tables)
+        names.insert(quint16(t.index), t.name);
+    const ScriptListing listing = disassembleScriptImage(r.image, {}, {}, names);
+    int tables = 0;
+    for (const ScriptListingLine &line : listing.lines)
+        if (line.mnemonic == QLatin1String("TABLE"))
+            tables += line.operands.contains(QLatin1String("table 1 (Torque Limit)"))
+                      || line.operands.contains(QLatin1String("table 2 (Torque Request)"))
+                      || line.operands.contains(QLatin1String("table 8 (Ghost)"));
+    CHECK(listing.valid && tables == 3);
+}
+
 void testTheListingRefusesWhatTheDeviceWouldRefuse()
 {
     QByteArray code;
@@ -1054,6 +1345,9 @@ int main()
     testACorruptImageIsRefusedBeforeTheSendClearsTheDevice();
 
     testTheListingNamesEveryOpcode();
+    testTheListingNamesTheFrameOpcodes();
+    testTheSimulatorRunsFrames();
+    testTheSimulatorReadsTables();
     testTheListingRefusesWhatTheDeviceWouldRefuse();
     testTheRetainedImageListsAsTheScriptItWas();
 

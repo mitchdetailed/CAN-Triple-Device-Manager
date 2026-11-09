@@ -28,7 +28,9 @@ QByteArray rangeHeader(quint16 start, quint16 count)
 // their label fields (V2_* in wire_structs.h) — one run of the 1.x struct; and
 // on one whose CRC8 records hold 8 elements (store v22, crc8Short), the CRC8
 // record's fields and first 8 element types, then its first 8 element values —
-// two runs.
+// two runs — and from store v26 (crc8Rule) the checksum rule's six bytes after
+// them, a third. Ours is a superset no unit takes whole (Crc8Config): a CAN
+// Triple's CRC8 record is its first CRC8_1X_RECORD_BYTES.
 struct Slice {
     int at;
     int bytes;
@@ -38,11 +40,14 @@ struct Slice {
     // its compound identifier's upper halves, kept beside ours
     // (DeviceTables::signalMuxHigh), V2_SIGNAL_HIGH_BYTES.
     int high = 0;
-    int total() const { return bytes + bytes2 + high; }
+    int at3 = 0;
+    int bytes3 = 0;
+    int total() const { return bytes + bytes2 + bytes3 + high; }
 };
 
 template <typename T>
-Slice sliceFor(bool labelsApart, bool crc8Short = false, bool signalHigh = false)
+Slice sliceFor(bool labelsApart, bool crc8Short = false, bool signalHigh = false,
+               bool crc8Rule = false)
 {
     if (labelsApart) {
         if constexpr (std::is_same_v<T, CanMessageConfig>)
@@ -52,9 +57,14 @@ Slice sliceFor(bool labelsApart, bool crc8Short = false, bool signalHigh = false
         if constexpr (std::is_same_v<T, RelayConfig>)
             return {V2_RELAY_AT, V2_RELAY_BYTES};
     }
-    if constexpr (std::is_same_v<T, Crc8Config>)
+    if constexpr (std::is_same_v<T, Crc8Config>) {
+        if (crc8Short && crc8Rule)
+            return {V2_CRC8_AT, V2_CRC8_BYTES, V2_CRC8_VALUES_AT, V2_CRC8_VALUES_BYTES,
+                    /*high=*/0, V2_CRC8_RULE_AT, V2_CRC8_RULE_BYTES};
         if (crc8Short)
             return {V2_CRC8_AT, V2_CRC8_BYTES, V2_CRC8_VALUES_AT, V2_CRC8_VALUES_BYTES};
+        return {0, CRC8_1X_RECORD_BYTES};
+    }
     return {0, int(sizeof(T))};
 }
 
@@ -71,9 +81,11 @@ QByteArray writePayload(quint16 start, const QVector<T> &items, int from, int co
         std::memcpy(out, item + slice.at, size_t(slice.bytes));
         if (slice.bytes2)
             std::memcpy(out + slice.bytes, item + slice.at2, size_t(slice.bytes2));
+        if (slice.bytes3)
+            std::memcpy(out + slice.bytes + slice.bytes2, item + slice.at3, size_t(slice.bytes3));
         if (slice.high)
             qToLittleEndian<quint32>(high ? high->value(from + i) : 0u,
-                                     out + slice.bytes + slice.bytes2);
+                                     out + slice.bytes + slice.bytes2 + slice.bytes3);
     }
     return b;
 }
@@ -103,8 +115,12 @@ bool appendItems(QVector<T> &dst, const QByteArray &payload, Slice slice = {0, i
         if (slice.bytes2)
             std::memcpy(reinterpret_cast<char *>(&item) + slice.at2, in + slice.bytes,
                         size_t(slice.bytes2));
+        if (slice.bytes3)
+            std::memcpy(reinterpret_cast<char *>(&item) + slice.at3, in + slice.bytes + slice.bytes2,
+                        size_t(slice.bytes3));
         if (slice.high && high) {
-            const quint32 h = qFromLittleEndian<quint32>(in + slice.bytes + slice.bytes2);
+            const quint32 h =
+                qFromLittleEndian<quint32>(in + slice.bytes + slice.bytes2 + slice.bytes3);
             const int idx = int(dst.size());
             if (h != 0 || idx < high->size()) {
                 if (high->size() <= idx)
@@ -216,10 +232,24 @@ void settleLabels(QVector<T> &records, QVector<QByteArray> &labels)
 // happened to equal one firmware's capacity would read a larger one short.
 constexpr int kWriteChunkCrc8 = 12;
 constexpr int kReadChunkCrc8 = 50;
-static_assert(4 + kReadChunkCrc8 * int(sizeof(Crc8Config)) <= 2030,
+// Against the largest record any unit takes, the CAN Triple's 40 bytes: ours is
+// a superset sent as the unit's slice of it (sliceFor).
+static_assert(4 + kReadChunkCrc8 * CRC8_1X_RECORD_BYTES <= 2030,
               "CRC8 read chunk must fit the response cap");
-static_assert(4 + kWriteChunkCrc8 * int(sizeof(Crc8Config)) <= MAX_TX_PAYLOAD,
+static_assert(4 + kWriteChunkCrc8 * CRC8_1X_RECORD_BYTES <= MAX_TX_PAYLOAD,
               "CRC8 write chunk must fit the payload cap");
+// Message options (the 2.0's store v26), 24 bytes each.
+constexpr int kWriteChunkMsgOptions = 20; // 4 + 20*24 = 484 (21 -> 508)
+constexpr int kReadChunkMsgOptions = 84;  // 4 + 84*24 = 2020
+static_assert(4 + kReadChunkMsgOptions * int(sizeof(MessageOptionConfig)) <= 2030
+                  && 4 + kWriteChunkMsgOptions * int(sizeof(MessageOptionConfig)) <= MAX_TX_PAYLOAD,
+              "message option chunks must fit the caps");
+// PID controllers (the 2.0's store v26), 64 bytes each.
+constexpr int kWriteChunkPid = 7;  // 4 + 7*64 = 452 (8 -> 516)
+constexpr int kReadChunkPid = 31;  // 4 + 31*64 = 1988 (32 -> 2052)
+static_assert(4 + kReadChunkPid * int(sizeof(PidConfig)) <= 2030
+                  && 4 + kWriteChunkPid * int(sizeof(PidConfig)) <= MAX_TX_PAYLOAD,
+              "PID controller chunks must fit the caps");
 // UDS request records (the 2.0's store v23), 82 bytes each.
 constexpr int kWriteChunkUds = 6;
 constexpr int kReadChunkUds = 24;
@@ -227,6 +257,18 @@ static_assert(4 + kReadChunkUds * int(sizeof(UdsConfig)) <= 2030,
               "UDS read chunk must fit the response cap");
 static_assert(4 + kWriteChunkUds * int(sizeof(UdsConfig)) <= MAX_TX_PAYLOAD,
               "UDS write chunk must fit the payload cap");
+// Lookup tables of any shape (the 2.0's store v25): Defs of 24 bytes, and the
+// 32-byte chunks their numbers are in.
+constexpr int kWriteChunkTableDefs = 20;
+constexpr int kReadChunkTableDefs = 84;
+constexpr int kWriteChunkTableData = 15;
+constexpr int kReadChunkTableData = 60;
+static_assert(4 + kReadChunkTableDefs * int(sizeof(TableDef)) <= 2030
+                  && 4 + kReadChunkTableData * int(sizeof(TableChunk)) <= 2030,
+              "lookup table read chunks must fit the response cap");
+static_assert(4 + kWriteChunkTableDefs * int(sizeof(TableDef)) <= MAX_TX_PAYLOAD
+                  && 4 + kWriteChunkTableData * int(sizeof(TableChunk)) <= MAX_TX_PAYLOAD,
+              "lookup table write chunks must fit the payload cap");
 
 // CMD_STAGE_PLAN's declaration: the format, the unit's table count, and the
 // records each table of this Send holds, in DeviceTable order, the paired
@@ -404,8 +446,10 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
     // labelled records go without their labels, and the names follow them.
     const bool labelsApart = tables.capacity.labelsApart();
     // And one whose CRC8 records hold 8 elements (store v22) takes the 2.0's
-    // record, two runs of ours.
+    // record, two runs of ours, and from store v26 the checksum rule's six
+    // bytes as a third.
     const bool crc8Short = tables.capacity.crc8LongRules();
+    const bool crc8Rule = tables.capacity.crc8Algorithms();
     // And one from store v24 (2.0.6) whose signal records end with their
     // identifiers' upper halves.
     const bool signalHigh = tables.capacity.selector32();
@@ -480,7 +524,7 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
         using Item = std::decay_t<decltype(items[0])>;
         // A record sent without its label is smaller than the chunk constant
         // was sized for: as many as the payload holds.
-        const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh);
+        const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh, crc8Rule);
         const int fit = (m_payloadBudget - 4) / slice.total();
         chunk = qMax(1, slice.total() < int(sizeof(Item)) ? fit : qMin(chunk, fit));
         for (int i = 0; i < items.size(); i += chunk) {
@@ -575,6 +619,23 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
     // UDS requests (store v23): mapped only for a target that makes them, so
     // nothing is sent to a unit without the table.
     addWrites(CMD_WRITE_UDS_CFG, tables.uds, kWriteChunkUds, QStringLiteral("UDS requests"));
+    // Lookup tables of any shape (store v25), mapped only for a target that
+    // keeps them. THE CHUNKS BEFORE THE DEFS, the 8x8's rule above: a Def names
+    // its chunks and is the only record carrying TABLEFLAG_ACTIVE, and the unit
+    // evaluates a table only once every one of its chunks is there.
+    addWrites(CMD_WRITE_TABLE_DATA, tables.tableData, kWriteChunkTableData,
+              QStringLiteral("lookup table data"));
+    addWrites(CMD_WRITE_TABLE_DEF, tables.tableDefs, kWriteChunkTableDefs,
+              QStringLiteral("lookup tables"));
+    // Message options (store v26), mapped only for a target that has them, so
+    // nothing is sent to a unit without the table. After the messages,
+    // conditions and channels they name; a Send to a 2.0 is staged beside the
+    // running configuration, so no order among them is ever live half-written.
+    addWrites(CMD_WRITE_MSG_OPTIONS, tables.msgOptions, kWriteChunkMsgOptions,
+              QStringLiteral("message options"));
+    // PID controllers (store v26), mapped only for a target that runs them, on
+    // the same terms.
+    addWrites(CMD_WRITE_PID_CFG, tables.pid, kWriteChunkPid, QStringLiteral("PID controllers"));
     // The compiled device script. Unlike the tables above there is no torn-state
     // window to design around: the firmware adopts a script only in
     // engine_load_script(), which runs on config LOAD, so a half-uploaded image
@@ -640,10 +701,15 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
         m_steps.append(s);
     }
 
+    // The bus setup in the unit's length: with the idle time on a unit that
+    // sleeps (a CAN Triple 2.0 from 2.1.0), the 11 bytes every other unit takes
+    // — a longer write is refused there, and that would leave the bus as it was.
+    const int setupBytes =
+        tables.capacity.busSleep() ? int(sizeof(ControlCanPayload)) : CONTROL_CAN_V1_BYTES;
     for (const ControlCanPayload &setup : busSetups) {
         Step s;
         s.cmd = CMD_CONTROL_CAN;
-        s.payload = QByteArray(reinterpret_cast<const char *>(&setup), sizeof(setup));
+        s.payload = QByteArray(reinterpret_cast<const char *>(&setup), setupBytes);
         s.stage = QStringLiteral("Configuring CAN %1").arg(setup.bus_idx);
         s.optional = true; // v1 firmware NACKs CONTROL_CAN — not fatal
         m_steps.append(s);
@@ -699,7 +765,7 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
                              bool skipIfUnsupported = false,
                              const QVector<quint32> *high = nullptr) {
             using Item = std::decay_t<decltype(items[0])>;
-            const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh);
+            const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh, crc8Rule);
             for (int i = 0; i < items.size(); i += chunk) {
                 const int count = qMin(chunk, int(items.size()) - i);
                 Step s;
@@ -771,6 +837,13 @@ void ConfigTransfer::buildSendSteps(const DeviceTables &sourceTables, bool verif
         addVerify(CMD_READ_CRC8_CFG, tables.crc8, kReadChunkCrc8,
                   QStringLiteral("CRC8 rules"));
         addVerify(CMD_READ_UDS_CFG, tables.uds, kReadChunkUds, QStringLiteral("UDS requests"));
+        addVerify(CMD_READ_TABLE_DEF, tables.tableDefs, kReadChunkTableDefs,
+                  QStringLiteral("lookup tables"));
+        addVerify(CMD_READ_TABLE_DATA, tables.tableData, kReadChunkTableData,
+                  QStringLiteral("lookup table data"));
+        addVerify(CMD_READ_MSG_OPTIONS, tables.msgOptions, kReadChunkMsgOptions,
+                  QStringLiteral("message options"));
+        addVerify(CMD_READ_PID_CFG, tables.pid, kReadChunkPid, QStringLiteral("PID controllers"));
         // skipIfUnsupported, to match the WRITE_SCRIPT step above: on pre-v5
         // firmware the write was skipped, so its read-back would NACK
         // ERR_INVALID_CMD too, and demanding it would abort a verify that has
@@ -995,7 +1068,8 @@ QList<ConfigTransfer::Step> ConfigTransfer::tableReadSteps(const QVector<int> &r
     // where the reply carries the device's stored chunks followed by zeros for
     // the rest (engine_table_read zero-fills past the active prefix), or on a
     // unit that takes a plan as far as its configuration holds. The mapper is
-    // what trims either back down to header + code_bytes.
+    // what trims either back down to the header, the code and (bytecode
+    // version 2) the link table after it.
     //
     // It would be read even without any of that, because the comparison in
     // main_window is byte-for-byte against what a Send would produce, and a
@@ -1009,6 +1083,17 @@ QList<ConfigTransfer::Step> ConfigTransfer::tableReadSteps(const QVector<int> &r
     addReads(CMD_READ_CRC8_CFG, DeviceTable::Crc8, kReadChunkCrc8, QStringLiteral("CRC8 rules"));
     // UDS requests, table 15: none to read on a unit without the table.
     addReads(CMD_READ_UDS_CFG, DeviceTable::Uds, kReadChunkUds, QStringLiteral("UDS requests"));
+    // Lookup tables of any shape, tables 16 and 17: none to read on a unit
+    // without them.
+    addReads(CMD_READ_TABLE_DEF, DeviceTable::TableDefs, kReadChunkTableDefs,
+             QStringLiteral("lookup tables"));
+    addReads(CMD_READ_TABLE_DATA, DeviceTable::TableData, kReadChunkTableData,
+             QStringLiteral("lookup table data"));
+    // Message options, table 18 (store v26): none to read on a unit without it.
+    addReads(CMD_READ_MSG_OPTIONS, DeviceTable::MsgOptions, kReadChunkMsgOptions,
+             QStringLiteral("message options"));
+    // PID controllers, table 19 (the same store): likewise.
+    addReads(CMD_READ_PID_CFG, DeviceTable::Pid, kReadChunkPid, QStringLiteral("PID controllers"));
     // The names, from a unit that keeps them apart: a slot per record over each
     // table's range, like the records, so the lists line up with them.
     // Optional with the rest: a unit that fails them loses its names from this
@@ -1076,6 +1161,7 @@ QByteArray ConfigTransfer::configurationFingerprint(const DeviceTables &source)
     settleLabels(tables.relays, tables.relayLabels);
     const bool labelsApart = tables.capacity.labelsApart();
     const bool crc8Short = tables.capacity.crc8LongRules();
+    const bool crc8Rule = tables.capacity.crc8Algorithms();
     const bool signalHigh = tables.capacity.selector32();
     QCryptographicHash hash(QCryptographicHash::Sha256);
     const auto addWord = [&](quint32 v) {
@@ -1090,26 +1176,27 @@ QByteArray ConfigTransfer::configurationFingerprint(const DeviceTables &source)
     const auto addTable = [&](quint32 id, auto const &items,
                               const QVector<quint32> *high = nullptr) {
         using Item = std::decay_t<decltype(items[0])>;
-        const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh);
+        const Slice slice = sliceFor<Item>(labelsApart, crc8Short, signalHigh, crc8Rule);
         // A signal record's upper halves (store v24), its last 4 bytes.
         const auto highOf = [&](int i) {
             char b[4];
             qToLittleEndian<quint32>(high ? high->value(i) : 0u, b);
             return QByteArray(b, 4);
         };
-        // A record's bytes as the unit takes them: one run, or two (the 2.0's
-        // CRC8 record), the second empty for every other.
+        // A record's bytes as the unit takes them: one run, or two or three
+        // (the 2.0's CRC8 record), the others empty for every other.
         const auto runOf = [&](int i, int which) {
             const char *item = reinterpret_cast<const char *>(items.constData() + i);
-            return which == 0 ? QByteArrayView(item + slice.at, slice.bytes)
-                              : QByteArrayView(item + slice.at2, slice.bytes2);
+            return which == 0   ? QByteArrayView(item + slice.at, slice.bytes)
+                   : which == 1 ? QByteArrayView(item + slice.at2, slice.bytes2)
+                                : QByteArrayView(item + slice.at3, slice.bytes3);
         };
         const auto nonzero = [](QByteArrayView r) {
             return std::any_of(r.begin(), r.end(), [](char c) { return c != 0; });
         };
         int n = int(items.size());
         while (n > 0) {
-            if (nonzero(runOf(n - 1, 0)) || nonzero(runOf(n - 1, 1))
+            if (nonzero(runOf(n - 1, 0)) || nonzero(runOf(n - 1, 1)) || nonzero(runOf(n - 1, 2))
                 || (slice.high && high && high->value(n - 1) != 0))
                 break;
             --n;
@@ -1120,6 +1207,8 @@ QByteArray ConfigTransfer::configurationFingerprint(const DeviceTables &source)
             hash.addData(runOf(i, 0));
             if (slice.bytes2)
                 hash.addData(runOf(i, 1));
+            if (slice.bytes3)
+                hash.addData(runOf(i, 2));
             if (slice.high)
                 hash.addData(highOf(i));
         }
@@ -1139,6 +1228,18 @@ QByteArray ConfigTransfer::configurationFingerprint(const DeviceTables &source)
     addTable(12, tables.integrators);
     addTable(13, tables.scriptChunks);
     addTable(14, tables.crc8);
+    // Lookup tables of any shape (store v25), only when there are some: every
+    // configuration without them keeps the fingerprint it had, so a project
+    // stored before them still opens with its configuration.
+    if (!tables.tableDefs.isEmpty() || !tables.tableData.isEmpty()) {
+        addTable(16, tables.tableDefs);
+        addTable(17, tables.tableData);
+    }
+    // Message options (store v26), the same way, and the PID controllers.
+    if (!tables.msgOptions.isEmpty())
+        addTable(18, tables.msgOptions);
+    if (!tables.pid.isEmpty())
+        addTable(19, tables.pid);
     // The names, where they are apart from the records: up to the last one
     // that is not empty, each as its length and bytes.
     if (labelsApart) {
@@ -1245,6 +1346,15 @@ QString ConfigTransfer::planClassificationFaultForTest(bool getPlan,
         tables.integrators.resize(1);
         tables.crc8.resize(1);
         tables.scriptChunks.resize(1);
+        tables.tableDefs.resize(1);
+        tables.tableData.resize(1);
+        // And the 2.0's own tables, which a CAN Triple 2.0 target's plan has:
+        // its UDS requests (store v23) and message options (store v26). A
+        // check run for a CAN Triple alone never asked for them, which is how
+        // the message options' read shipped unclassified.
+        tables.uds.resize(1);
+        tables.msgOptions.resize(1);
+        tables.pid.resize(1);
         // A project too, on a unit that keeps one, so its writes and its
         // read-back are in the plan the check runs over.
         if (capacity.keepsProject())
@@ -1397,14 +1507,23 @@ void ConfigTransfer::runNext()
                 m_deviceConfigName = QString::fromUtf8(nul >= 0 ? payload.left(nul) : payload);
             }
             if (step.captureBusSetup) {
-                // Three packed records, bus 1..3 in order. A short or oversized
-                // reply is left as "not read" rather than half-applied: a
+                // Three packed records, bus 1..3 in order: of 13 bytes from a
+                // unit that sleeps (2.0 from 2.1.0), of 11 from every other,
+                // whose records read as idle time 0. A reply of neither size
+                // is left as "not read" rather than half-applied: a
                 // partially-believed bus map is worse than an admitted guess,
                 // because the guess at least tells the user to go and look.
-                if (payload.size() == 3 * int(sizeof(ControlCanPayload))) {
+                const int each = payload.size() == 3 * int(sizeof(ControlCanPayload))
+                                     ? int(sizeof(ControlCanPayload))
+                                 : payload.size() == 3 * CONTROL_CAN_V1_BYTES ? CONTROL_CAN_V1_BYTES
+                                                                              : 0;
+                if (each != 0) {
                     m_deviceBusSetup.resize(3);
-                    std::memcpy(m_deviceBusSetup.data(), payload.constData(),
-                                size_t(payload.size()));
+                    for (int b = 0; b < 3; ++b) {
+                        ControlCanPayload s{};
+                        std::memcpy(&s, payload.constData() + b * each, size_t(each));
+                        m_deviceBusSetup[b] = s;
+                    }
                 }
             }
             if (step.captureMsgPasswords
@@ -1517,9 +1636,14 @@ void ConfigTransfer::runNext()
                 case 14:
                     placed = appendItems(m_readTables.crc8, payload,
                                          sliceFor<Crc8Config>(
-                                             apart, m_readTables.capacity.crc8LongRules()));
+                                             apart, m_readTables.capacity.crc8LongRules(), false,
+                                             m_readTables.capacity.crc8Algorithms()));
                     break;
                 case 15: placed = appendItems(m_readTables.uds, payload); break;
+                case 16: placed = appendItems(m_readTables.tableDefs, payload); break;
+                case 17: placed = appendItems(m_readTables.tableData, payload); break;
+                case 18: placed = appendItems(m_readTables.msgOptions, payload); break;
+                case 19: placed = appendItems(m_readTables.pid, payload); break;
                 }
                 if (!placed) {
                     emit finished(false, QStringLiteral("%1 — out-of-order device response")

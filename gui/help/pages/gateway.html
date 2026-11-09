@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Gateway Functions</title>
+<link rel="stylesheet" type="text/css" href="help.css">
+</head>
+<body>
+<h1>Gateway Functions</h1>
+
+<p>A <b>CAN Triple 2.0 with firmware 2.1.0 or later</b> does more with a message
+than receive it or send it on a rate. It can send a message when what it
+carries changes, when something happens, or as the answer to a frame it
+received; stamp an alive counter and a checksum of several kinds; receive a
+whole range of identifiers through one message; go quiet with the vehicle; and
+answer a scan tool as an ECU would. This page covers each of them.</p>
+
+<p>Every one is a setting of a message in
+<a href="communications.html">Communications</a>, or of a bus. On a target that
+cannot run it, the control is greyed out and its tooltip says what the target
+lacks. A configuration that uses none of them is the configuration it always
+was, and runs on every firmware.</p>
+
+<h2 id="tx-modes">When a transmit message is sent</h2>
+
+<p>A transmit message's <b>Parameters</b> tab chooses how it is sent. The first
+three are the long-standing ones; the next four are new with 2.1.0.</p>
+
+<table>
+<tr><th>Choice</th><th>Sent</th><th>Its settings</th></tr>
+<tr><td><b>Cyclic</b></td><td>On its Transmit Rate, always.</td><td>Transmit Rate</td></tr>
+<tr><td><b>Triggered</b></td><td>On its Transmit Rate while a User Condition
+holds — see <a href="communications.html#triggered">Triggered transmit</a>.</td>
+<td>Transmit Rate, the condition</td></tr>
+<tr><td><b>Device Script</b></td><td>Only when the device script sends it — see
+<a href="communications.html#script-sent">Sent by the device script</a>.</td><td>—</td></tr>
+<tr><td><b>On Change</b></td><td>When what its frames carry changes, no sooner
+than its Least Gap after the last one; and on its rate as well, whatever they
+carry, while <b>Heartbeat</b> is ticked.</td><td>Least Gap, Heartbeat (the
+rate)</td></tr>
+<tr><td><b>On Event</b></td><td>When a User Condition becomes true: its
+<b>Frames</b> frames, a <b>Frame Gap</b> apart, and nothing more until the
+condition has been false and becomes true again.</td><td>the condition, Frames,
+Frame Gap</td></tr>
+<tr><td><b>On Receipt</b></td><td>At once, each time a frame of the chosen
+<b>Received Message</b> arrives: its bytes as received, with this message's own
+channels packed over them, on this message's bus and identifier. A frame that
+arrives within the Least Gap of the last one sent is not passed on.
+<b>Keep its length</b> sends the received frame's length rather than this
+message's.</td><td>Received Message, Least Gap, Keep its length</td></tr>
+<tr><td><b>On Request</b></td><td>As an ECU's answer to a diagnostic request,
+and never otherwise — see <a href="#answers">Answering diagnostic
+requests</a>.</td><td>the Diagnostic Answer group</td></tr>
+</table>
+
+<p><b>On Change</b> is what a dashboard wants from a slow-moving value: nothing
+on the bus while the value stands still, a frame as soon as it moves, and
+(with Heartbeat) a frame every so often anyway, so that a receiver which
+times a message out still hears it. <b>On Receipt</b> is the gateway's
+rewrite: a frame comes in on one bus and goes out, at once, on another — with
+some of its bytes changed, under a different identifier, or both.</p>
+
+<h3 id="period">Any transmit period</h3>
+
+<p>The <b>Transmit Rate</b> box takes a rate or a period, typed or chosen:
+<code>50 Hz</code>, <code>12.5 Hz</code>, <code>40 ms</code>, anywhere from 5 ms
+to 65,535 ms. The unit runs its transmit slots every 5 ms, so a period that is
+not a multiple of 5 ms is kept on average. This works on a CAN Triple too.</p>
+
+<h2 id="counter">Alive counters</h2>
+
+<p>A transmit message's <b>Alive Counter</b> tab gives every frame a rolling
+counter, which a receiver checks to know each frame is a new one: tick
+<b>An alive counter in every frame</b>, and set</p>
+
+<ul>
+<li><b>Start Bit</b> and <b>Length</b> — where it is, numbered as a channel's
+start bit is, in the message's byte order; 1 to 16 bits;</li>
+<li><b>Minimum</b>, <b>Maximum</b> and <b>Step</b> — it counts from the minimum
+to the maximum by the step, then starts again. A maximum below the minimum
+means the field's whole range;</li>
+<li>a channel, optionally, told each value as it is sent.</li>
+</ul>
+
+<p>The counter is written after the channels and before the checksum, so a
+<a href="#checksum">checksum</a> covers it. A frame that replaces one still
+waiting to go keeps that frame's count, so a receiver never sees a number
+skipped.</p>
+
+<h2 id="id-mask">Receiving a range of identifiers</h2>
+
+<p>A receive message's <b>Identifier Mask</b> takes in every frame whose
+identifier matches its Base Address in the bits where the mask has a 1 —
+wherever no receive message has that identifier exactly. The identifier's
+other bits, gathered from low to high, can be told to a channel (the
+<b>matched identifier</b>) before the frame's channels are worked out.</p>
+
+<p>The usual use is J1939: mask <code>0x03FFFF00</code> receives a parameter
+group from any source address, and the channel says which source sent it.</p>
+
+<h2 id="checksum">Checksums</h2>
+
+<p>A <a href="communications.html#crc8">Transmit CRC8</a> message's checksum is
+no longer only a CRC-8. Its <b>Checksum</b> group chooses the
+<b>Algorithm</b>:</p>
+
+<ul>
+<li><b>CRC</b>, 8 or 16 bits wide: the polynomial, Initial Value, Final XOR and
+reflections as before, each up to 16 bits;</li>
+<li><b>Sum</b> or <b>XOR</b> of the elements' bytes, 4 to 16 bits wide, of whole
+bytes or of their <b>Nibbles</b>, and optionally <b>Negate</b>d (two's
+complement), as many manufacturers' simple checks are.</li>
+</ul>
+
+<p>The checksum can sit anywhere: its <b>Byte</b> and the <b>Bit</b> of that byte
+its least significant bit is in, in the message's byte order, so a 4-bit
+checksum can share a byte with a 4-bit counter. Two more elements join the
+list: the frame's <b>Length</b>, and a <b>Data ID</b> — one of the sixteen
+<b>Data IDs</b> chosen by the frame's 4-bit counter, as AUTOSAR's E2E profile 2
+has it.</p>
+
+<h2 id="sleep">Vehicle sleep</h2>
+
+<p>A parked vehicle's network goes quiet, and a unit that keeps sending its own
+frames keeps it awake and flattens the battery. Each bus's options in
+Communications have <b>Vehicle Sleep</b>: <i>Not watched</i>, or how many
+seconds of quiet mean the vehicle is asleep. A bus that has received nothing for
+that long is quiet — and one that has never received anything counts as quiet.
+While every watched bus is quiet the unit is <b>asleep</b>:</p>
+
+<ul>
+<li>it sends none of its <i>own</i> traffic — no cyclic, triggered, On Change or
+On Event messages, no UDS requests;</li>
+<li>what it passes on carries on: relays, routing, On Receipt and the device
+script's sends, because those happen only when something arrives.</li>
+</ul>
+
+<p>The first frame on a watched bus wakes it. The channels <b>Device Asleep</b>
+(1 while asleep) and <b>Device CAN1/2/3 Idle Time</b> (seconds since the bus
+last received) show it working, and the <a href="online.html#event-log">event
+log</a> records each sleep and wake.</p>
+
+<h2 id="fd-classic">CAN FD frames and classic buses</h2>
+
+<p>A frame of more than eight bytes can only travel on a bus running CAN FD. One
+that would leave on a classic bus — a relay, a route or a forward from an FD bus
+is how one gets there — is <b>dropped and counted</b> in that bus's <b>Device
+CAN<i>n</i> Tx Dropped</b>, rather than sent as a classic frame of its first
+eight bytes, which no classic node would read correctly. Check Channels warns
+of every relay, route or forward that can do it.</p>
+
+<h2 id="answers">Answering diagnostic requests</h2>
+
+<p>A transmit message set to <b>On Request</b> is an ECU's answer. Its
+<b>Diagnostic Answer</b> group says what it answers:</p>
+
+<ul>
+<li><b>Request ID</b> — the address the request arrives on, the ECU's own
+(physical) one: 0x7E0 for an engine, or 0x18DA10F1 in 29 bits;</li>
+<li><b>Functional ID</b> — ticked, the address every ECU listens on is answered
+too: 0x7DF, or 0x18DB33F1;</li>
+<li><b>Request</b> — what a request must be, exactly, in hex, the service first:
+<code>01 0C</code> asks for engine speed, <code>22 F1 90</code> reads a data
+identifier. One to seven bytes, a single frame;</li>
+<li><b>Answer Begins</b> — the answer's fixed bytes, before its channels:
+<code>41 0C</code> for <code>01 0C</code>. <b>Usual</b> fills in the usual
+positive answer, the service plus 0x40 then the rest of the request;</li>
+<li><b>Padding</b> — the byte each frame is padded to eight with, or none;</li>
+<li><b>Answers Channel</b> — optional, counted up by one at every answer.</li>
+</ul>
+
+<p>The message's <b>Answer ID</b> (where its Base Address usually is) is the
+identifier it answers on — 0x7E8 for a request on 0x7E0 — and its
+<b>Channel Bytes</b> the bytes of channels after the fixed ones, packed as any
+transmit message's are. An answer of up to seven bytes goes in one frame; a
+longer one, a VIN for instance, goes in consecutive frames under the tester's
+flow control, one long answer at a time on each bus.</p>
+
+<h3 id="obd">OBD-II</h3>
+
+<p><b>OBD-II…</b>, beside Import DBC… in Communications, builds the answers a
+scan tool, a phone app or an OBD gauge asks for, as if the unit were the
+vehicle's engine ECU:</p>
+
+<ul>
+<li>the <b>Mode 01 PIDs</b> you give a channel — engine speed (0C), coolant
+temperature (05), vehicle speed (0D) and others, each scaled as the standard
+says, from a channel in the unit the table shows;</li>
+<li>the "PIDs supported" answers, worked out from the PIDs given;</li>
+<li>optionally <b>Monitor status</b> (01 01) with no warning lamp and no codes;
+<b>No trouble codes</b> (03, 07) and clearing them (04); the <b>VIN</b> (09 02);
+and an <b>ECU name</b> (09 0A).</li>
+</ul>
+
+<p>Choose the bus, 11- or 29-bit identifiers and which ECU the unit is (0, the
+engine, answers on 0x7E8). The answers arrive in the bus's list as ordinary
+On Request messages named <i>OBD …</i>, to edit or remove like any other.
+Check Channels warns when the "PIDs supported" answers no longer match the
+PIDs that are answered.</p>
+
+<h2 id="uds-channels">Live data in UDS requests</h2>
+
+<p>A <a href="communications.html#uds">UDS request</a>'s <b>Request Channels</b>
+are packed over the request's bytes each time it goes, laid out as a transmit
+message's channels are over its frame: the value a <code>2E</code> writes, or a
+key a <code>27</code> sends, comes from a channel rather than being fixed in the
+request. Add… picks a channel and where it goes.</p>
+
+<h2>Maths with a memory</h2>
+
+<p>Five <a href="math-channels.html">Math Channel</a> operations remember their
+last value: <b>Rate of change</b>, <b>Slew limit</b>, <b>Hold</b>,
+<b>Peak hold</b> and <b>Trough hold</b>. See
+<a href="math-channels.html#memory">Operations with a memory</a>.</p>
+
+<h2>Closed loops, tables and the script</h2>
+
+<p>The same firmware runs <a href="pid.html">PID controllers</a> —
+<b>Calculations → PID Controllers…</b>, a loop holding a measured channel at its
+setpoint every 10&nbsp;ms, with anti-windup, a smoothed derivative, a
+feed-forward, an enable that does not jump the output, and gains that can come
+from a table. A <a href="device-scripts.html#tables">device script</a> can read
+any lookup table at inputs of its own with <code>table()</code>, and the device
+channel <b>Device Script Running</b> tells a User Condition when a script has
+stopped, so the outputs it drives can go to safe values. The Tables dialog's
+<a href="tables.html#invert">Invert…</a> makes the table that reads another
+the other way round.</p>
+
+<h2>Room</h2>
+
+<p>The options each message uses, the counters' and the rates' memories, each
+PID controller's state, and each bus's buffer for long diagnostic answers come
+out of the unit's memory beside everything else;
+<a href="can-triple-2.html#room">How much it holds</a> and Check Channels count
+them.</p>
+
+<h2>See also</h2>
+
+<ul>
+<li><a href="communications.html">Communications: Messages &amp; Sections</a></li>
+<li><a href="can-triple-2.html">The CAN Triple 2.0</a></li>
+<li><a href="online.html#event-log">The event log</a></li>
+<li><a href="dbc-import.html#export">Exporting a DBC</a></li>
+</ul>
+
+<p class="footer">CAN Triple Device Manager — this documentation is part of the program and licensed under the MIT License. See <a href="license.html">License</a>.</p>
+</body>
+</html>

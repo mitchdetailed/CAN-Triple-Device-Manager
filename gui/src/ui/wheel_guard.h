@@ -10,8 +10,8 @@
 // The event is not simply swallowed. It is handed to the nearest enclosing
 // scroll area so the surrounding view still scrolls normally — otherwise the
 // wheel would go dead over parts of a tall dialog, which is its own annoyance.
-// Values are still editable by typing, by the up/down buttons, and by the
-// arrow keys once the field has focus.
+// Values are still editable by typing, and by the arrow keys once the field
+// has focus. (No field has up/down buttons: field_widths.h.)
 #pragma once
 
 #include <QAbstractScrollArea>

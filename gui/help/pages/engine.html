@@ -36,28 +36,32 @@ has its channels set to their default values (where the section asks for
 it).</td></tr>
 <tr><td>3</td><td><a href="constants.html">Constants</a></td><td>Fixed values
 are written to their channels.</td></tr>
-<tr><td>4</td><td><a href="tables.html">Lookup tables</a></td><td>2×16 tables,
-then 8×8 tables.</td></tr>
+<tr><td>4</td><td><a href="tables.html">Lookup tables</a></td><td>In list order
+on a CAN Triple 2.0 from firmware 2.0.12; on any other unit the 1-axis tables,
+then the 2-axis ones.</td></tr>
 <tr><td>5</td><td><a href="math-channels.html">Math channels</a></td><td>All
 rows, in row order — <b>Move Up</b> / <b>Move Down</b> in each Calculations
 dialog set the order of that dialog's rows.</td></tr>
-<tr><td>6</td><td><a href="counters.html">Up/Down counters</a></td><td>Edge
+<tr><td>6</td><td><a href="pid.html">PID controllers</a></td><td>A CAN Triple
+2.0 from firmware 2.1.0: every controller, in list order, over the real elapsed
+time — on the pass only, never on a received frame's chain.</td></tr>
+<tr><td>7</td><td><a href="counters.html">Up/Down counters</a></td><td>Edge
 detection and rate steps.</td></tr>
-<tr><td>7</td><td><a href="timers.html">Timers</a></td><td>Advance by the real
+<tr><td>8</td><td><a href="timers.html">Timers</a></td><td>Advance by the real
 elapsed time.</td></tr>
-<tr><td>8</td><td><a href="integrators.html">Integrators</a></td><td>Accumulate
+<tr><td>9</td><td><a href="integrators.html">Integrators</a></td><td>Accumulate
 by the real elapsed time.</td></tr>
-<tr><td>9</td><td><a href="conditions.html">User Conditions</a></td><td>All
+<tr><td>10</td><td><a href="conditions.html">User Conditions</a></td><td>All
 comparisons, in row order — after everything above, so a condition on a math or
 table result sees the value computed this pass. Each condition's
 <a href="conditions.html#modes">mode</a> is applied here too: a Set/Reset latch
 is set, reset or held, and a Momentary's hold is spent against the elapsed
 time.</td></tr>
-<tr><td>10</td><td><a href="device-scripts.html">Device script</a></td><td>The
+<tr><td>11</td><td><a href="device-scripts.html">Device script</a></td><td>The
 script's <code>on_tick</code> runs last of the calculation stages, within its
 per-pass budget, so it sees everything the pass produced and its outputs still
 reach the transmit stage below.</td></tr>
-<tr><td>11</td><td>Transmit</td><td>Every transmit message whose period has
+<tr><td>12</td><td>Transmit</td><td>Every transmit message whose period has
 elapsed is composed from the channel values as they stand now — the freshest
 the pass can offer — and queued to its bus. Composition packs every transmitted
 channel (and a compound message's identifier selector) into the frame first;
@@ -99,9 +103,12 @@ window restarts.</li>
 <li><b>Channel decode</b> — the matched section's channels are extracted and
 scaled into their values.</li>
 <li><b>Recalculation</b> — constants, lookup tables, math, counters' edge
-detection and User Conditions re-run (the same stages 3–6 and 9 above, in the
-same order), so anything derived from the received channels updates immediately
-rather than up to 10&nbsp;ms later. A <b>was received</b> comparison naming this
+detection and User Conditions re-run (stages 3–5, 7 and 10 above, in the same
+order), so anything derived from the received channels updates immediately
+rather than up to 10&nbsp;ms later. On a CAN Triple 2.0 from firmware 2.0.3,
+the timers whose Start or Stop is a <b>Message Received</b> or <b>Message
+Transmitted</b> comparison run here too, between the counters and the User
+Conditions (stage 8). A <b>was received</b> comparison naming this
 message is true on exactly this evaluation, which is why no received frame can
 be missed however fast they arrive.</li>
 <li><b>Routing</b> — if the section routes to other buses, the frame is
@@ -112,11 +119,13 @@ forwarded last, after the recalculation.</li>
 constant, a table, a math row, a counter or a User Condition is re-run when
 something it reads — a received channel, or the output of another row —
 actually took a new value; when it reads a message event; or when time itself
-moves it: a Rate counter always, and a User Condition for as long as it has a
-Momentary hold to spend or a "for" duration still running. A row that is none
-of those is left alone, by a received frame and by the 10&nbsp;ms pass alike,
-because running it would change nothing. Timers, integrators and the device
-script are not skipped: they run on every pass.<br><br>
+moves it: a Rate counter, a Rate of change and a Slew limit always, an
+Exponential moving average once it has started, and a User Condition for as
+long as it has a Momentary hold to spend or a "for" duration still running. A
+row that is none of those is left alone, by a received frame and by the
+10&nbsp;ms pass alike, because running it would change nothing. Timers,
+integrators, PID controllers and the device script are not skipped: they run
+on every pass.<br><br>
 The results are identical to re-running every row every time, which is what
 earlier firmware did. That is tested rather than assumed: the same random
 configurations and traffic are run both ways and every channel compared after
@@ -128,14 +137,21 @@ cost almost nothing.</p>
 
 <p>A counter's <em>edge detection</em> runs here, told that no time has passed:
 a frame can step a counter on an edge, and cannot advance a rate-based one.
-Timers and integrators do <em>not</em> run here at all — they advance on
-the 10&nbsp;ms clock only, because they measure time. A Momentary condition's
+Timers, integrators and PID controllers advance on the 10&nbsp;ms clock only,
+because they measure time. Integrators and PID controllers do <em>not</em> run
+here at all. A timer runs here only on a CAN Triple 2.0 from firmware 2.0.3,
+and only when its Start or Stop is a <b>Message Received</b> or <b>Message
+Transmitted</b> comparison; it is told that no time has passed, so the frame
+can start or stop it but cannot advance it. Any other unit reads such a trigger
+on the pass alone, after the frame has used its event, so a <b>Message
+Received</b> one never fires there (see <a href="timers.html#messages-1x">Timers</a>).
+A Momentary condition's
 hold measures time in the same way and is likewise spent on the pass alone: the
 recalculation above is told that no time has passed, so a burst of frames
 cannot cut a pulse short. The device script's
 <code>on_tick</code> does not run here either: it is a per-pass hook with a
-per-pass budget, not a per-frame one. Both pick up the received values on the
-next pass, at most 10&nbsp;ms later.</p>
+per-pass budget, not a per-frame one. All of them pick up the received values
+on the next pass, at most 10&nbsp;ms later.</p>
 
 <h2>Reading across the order: the one-pass lag</h2>
 
@@ -231,7 +247,12 @@ than from the phase the message was given at load. See
 <tr><td>Counters</td><td>Every pass; edge detection also on every matched
 received frame — likewise only the rows with something to do; a Rate counter
 runs on every pass</td></tr>
-<tr><td>Timers, integrators</td><td>Every pass only</td></tr>
+<tr><td>Timers</td><td>Every pass. On a CAN Triple 2.0 from firmware 2.0.3, a
+timer whose Start or Stop is a <b>Message Received</b> or <b>Message
+Transmitted</b> comparison is also run on every matched received frame, so a
+received message starts or stops it on the frame itself; its time still
+advances only on the pass</td></tr>
+<tr><td>Integrators, PID controllers</td><td>Every pass only</td></tr>
 <tr><td>A Momentary condition's hold</td><td>Spent every pass only — a received
 frame does not advance it</td></tr>
 <tr><td>Message events for a condition's <b>was received</b> /

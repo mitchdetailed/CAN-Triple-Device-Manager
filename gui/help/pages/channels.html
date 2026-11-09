@@ -282,10 +282,12 @@ power-up</b> and survive sending or clearing a configuration.</p>
 
 <h3>Supply (CAN Triple 2.0)</h3>
 
-<p>The CAN Triple 2.0 measures its own supply; the CAN Triple (1.x) does not,
-and there these read 0. <b>Monitor Channels</b> leaves them out when it is
-connected to a unit that does not measure them, and <b>Send Configuration</b>
-says so when a configuration that reads them goes to one.</p>
+<p>The CAN Triple 2.0 measures its own supply; the CAN Triple (1.x) does not.
+A configuration made for the CAN Triple does not offer these channels or send
+them, so they take none of its channel room. One that reads them anyway, such
+as a CAN Triple 2.0 configuration whose target was changed, keeps them: they
+read 0 there, and <b>Send Configuration</b> says so. <b>Monitor Channels</b>
+leaves them out when it is connected to a unit that does not measure them.</p>
 
 <table>
 <tr><th>Channel</th><th>Type</th><th>Meaning</th></tr>
@@ -298,14 +300,18 @@ average smooths away.</td></tr>
 <tr><td>Device Supply Voltage Maximum</td><td>u16, 2&nbsp;dp, V</td>
 <td>The highest single reading since power-up.</td></tr>
 <tr><td>Device USB Supply Voltage</td><td>u16, 2&nbsp;dp, V</td>
-<td>The 5&nbsp;V the USB port provides the unit: about 5.3&nbsp;V with a computer
+<td>The 5&nbsp;V the USB port provides the unit: about 5&nbsp;V with a computer
 connected, 0 without one.</td></tr>
 </table>
 
-<p>The minimum and maximum count only while a supply is connected (1&nbsp;V or
-more). A unit running from USB alone reads 0 for both until a supply is
-connected, and unplugging the supply does not record the fall to 0&nbsp;V as a
-minimum. Both are kept since power-up, like the MCU's own excursions. See also
+<p>A supply counts as connected from 1&nbsp;V, or from 6&nbsp;V while USB is
+connected: below that the unit runs from USB, and Device Supply Voltage reads
+0. The minimum and maximum count only while a supply is connected. A unit
+running from USB alone reads 0 for both until a supply is connected, and
+unplugging the supply does not record its fall as a minimum. A dip under
+6&nbsp;V with USB connected counts if the supply is back within half a second,
+as a cranking dip is. Both are kept since power-up, like the MCU's own
+excursions. See also
 <a href="can-triple-2.html">The CAN Triple 2.0</a>.</p>
 
 <p>A device channel cannot be edited or deleted: its type, resolution and range
@@ -315,7 +321,11 @@ are fixed by the firmware, so the Channel Editor opens it read-only.</p>
 the device with every configuration, whether or not anything in your document
 reads it, so all of them appear in <b>Monitor Channels</b> as soon as you send a
 configuration and connect. That is the point: when a bus starts misbehaving you
-want the error counters in front of you, not a rebuild-and-resend cycle first.</p>
+want the error counters in front of you, not a rebuild-and-resend cycle first.
+The exception is a configuration made for the CAN Triple (1.x): it leaves out
+the device channels only the CAN Triple 2.0 publishes (the supply readings,
+<b>Device Asleep</b>, <b>Device CAN1</b>–<b>3 Idle Time</b> and <b>Device
+Script Running</b>), which would read 0 there, and does not offer them.</p>
 
 <p class="note">A secure package (<code>.ct3s</code>) is the one exception, and
 only for the Tx Dropped channels. A package carries them only when its
@@ -364,9 +374,11 @@ Timeout <i>and</i> has "Default value on timeout" enabled (see
 <li><b>Kept</b> keeps the channel's value across power cycles: tick it and a
 CAN Triple 2.0 puts the value back when it starts, before anything runs. A
 received channel then reads its last value until its message arrives, and a
-Set/Reset User Condition comes back latched as it was. A calculation worked out
-again on every pass (Math, a table, a Momentary condition) is worked out at once
-anyway, so keeping it changes nothing. Kept channels share the unit's room for
+Set/Reset User Condition comes back latched as it was, and an
+<a href="math-channels.html#ema">exponential moving average</a> averages on from
+it. Any other calculation worked out again on every pass (Math, a table, a
+Momentary condition) is worked out at once anyway, so keeping it changes
+nothing. Kept channels share the unit's room for
 kept values with the counters and integrators set to Preserve value (349 on a
 CAN Triple 2.0; see <a href="can-triple-2.html#room">How much it holds</a>). The
 box is offered only when the target firmware keeps channels, and never for a
@@ -380,7 +392,7 @@ is a <b>Transmit CRC8</b>, which computes a checksum and publishes it into a
 channel ("CAN 1 · Dash CRC8" — see
 <a href="communications.html#crc8">Transmit CRC8</a>); the device really does
 write that one. Otherwise: Math, User Condition, Counter, Timer, Integrator,
-Constant, Table 2x16, Table 8x8, or <b>Internal</b> for a <b>Device Channel</b>,
+Constant, Table, or <b>Internal</b> for a <b>Device Channel</b>,
 which the unit produces itself whether or not anything uses it.
 <br>Two entries separated by a comma mean two things write the channel — they
 share one slot and whichever runs last wins, which

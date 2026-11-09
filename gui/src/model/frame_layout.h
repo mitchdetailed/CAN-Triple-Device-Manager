@@ -81,6 +81,16 @@ namespace ct {
 // "always active" and never consults the window at all.
 QList<int> identifierBitPositions(const CompoundIdentifier &ident);
 
+// The bits a Transmit CRC8's checksum is stamped over: its byte for a CRC-8 at a
+// byte, and from the checksum rule (a CAN Triple 2.0 from 2.1.0) crcWidth bits
+// from crcBitOffset of crcByteLocation in the section's byte order, as a
+// channel's are walked. Empty for any other section.
+QList<int> checksumBitPositions(const CommsSection &section);
+// The bits a transmit message's alive counter is written to (2.1.0): its
+// counterBits from counterStartBit in the section's byte order. Empty when it
+// has none.
+QList<int> counterBitPositions(const CommsSection &section);
+
 // Every bit of the frame that is spoken for by something OTHER than a channel,
 // as bit position -> a short reason fit to show in a tooltip.
 //
@@ -97,6 +107,8 @@ struct LayoutClash
         ChannelChannel,    // two rows in the same frame variant
         ChannelIdentifier, // a row under a compound identifier's selector
         ChannelCrc,        // a row in the byte a Transmit CRC8 stamps
+        ChannelCounter,    // a row under the alive counter (2.1.0)
+        CounterCrc,        // the alive counter under the checksum (2.1.0)
     };
 
     Kind kind = ChannelChannel;

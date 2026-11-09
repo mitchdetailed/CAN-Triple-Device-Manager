@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "engine_core.h"    /* ENGINE_TABLE_*: which table each record is */
 #include "flash_store.h"    /* CapacityReport and its initializer: the unit's own report */
 #include "fw_image.h"
 #include "protocol.h"
@@ -42,6 +43,9 @@ const unsigned v2_app_max_size = FW_APP_MAX_SIZE;
 const unsigned v2_bootloader_version = FW_BOOTLOADER_VERSION;
 const unsigned v2_oldest_image_bootloader = FW_OLDEST_IMAGE_BOOTLOADER;
 const unsigned v2_product = FW_PRODUCT_THIS_BOARD;
+/* A board revision read from the OTP record's HW Version (from 2.1.0): the
+ * 2.0 line's own source, beside the three the 1.x headers also define. */
+const unsigned v2_hw_rev_source_record = HW_REV_SOURCE_RECORD;
 
 unsigned v2_version_pack(unsigned major, unsigned minor, unsigned patch)
 {
@@ -89,7 +93,7 @@ const unsigned v2_msgtx_no_brs = MSGTX_NO_BRS;
 /* UDS requests (store v23): the commands, the record, the flags, the limits. */
 const unsigned v2_uds[9] = {CMD_WRITE_UDS_CFG, CMD_READ_UDS_CFG, sizeof(UdsConfig),
                             MSGTX_UDS_REQUEST, MSGRX_UDS_RESPONSE, CAPACITY_CAN_UDS_REQUESTS,
-                            UDS_REQUEST_MAX, MAX_UDS_REQUESTS, FLASH_NUM_TABLES - 1u /* ENGINE_TABLE_UDS */};
+                            UDS_REQUEST_MAX, MAX_UDS_REQUESTS, ENGINE_TABLE_UDS};
 /* The label store: its commands, kinds and slot width, where the capacity report
  * says so, and the three records it took the names out of, field by field. */
 const unsigned v2_label_cmds[2] = {CMD_WRITE_LABELS, CMD_READ_LABELS};
@@ -164,8 +168,8 @@ const unsigned v2_usb_mode_offsets[3] = {
 };
 /* Transmit CRC8 on the 2.0 line: the element spellings, the features the
  * report states, and how many rules the unit holds. */
-const unsigned v2_crc8_features =
-    CAPACITY_CRC8_WHOLE_ID | CAPACITY_CRC8_DATA_RUNS | CAPACITY_CRC8_LONG_RULES;
+const unsigned v2_crc8_features = CAPACITY_CRC8_WHOLE_ID | CAPACITY_CRC8_DATA_RUNS
+                                  | CAPACITY_CRC8_LONG_RULES | CAPACITY_CRC8_ALGORITHMS;
 const unsigned v2_crc8_long_rules = CAPACITY_CRC8_LONG_RULES;
 const unsigned v2_crc8_whole_id = CAPACITY_CRC8_WHOLE_ID;
 const unsigned v2_crc8_data_runs = CAPACITY_CRC8_DATA_RUNS;
@@ -183,6 +187,15 @@ const unsigned v2_script_budget = SCRIPT_TICK_BUDGET;
 const unsigned v2_script_op_count = SCRIPT_OP_COST_COUNT;
 static const unsigned char k_script_costs[SCRIPT_OP_COST_COUNT] = SCRIPT_OP_COSTS_INIT;
 const unsigned char *const v2_script_costs = k_script_costs;
+/* And the frame opcodes', 0x40.. (bytecode version 2, FRAMES), with the
+ * version and the frame buffers' limits the report states. */
+const unsigned v2_script_version = SCRIPT_BYTECODE_VERSION;
+const unsigned v2_script_frame_first = SCRIPT_OP_FRAME_FIRST;
+const unsigned v2_script_frame_op_count = SCRIPT_FRAME_OP_COUNT;
+static const unsigned char k_frame_costs[SCRIPT_FRAME_OP_COUNT] = SCRIPT_FRAME_OP_COSTS_INIT;
+const unsigned char *const v2_script_frame_costs = k_frame_costs;
+const unsigned v2_script_frame_limits[4] = {SCRIPT_MAX_LINKS, SCRIPT_MAX_DEPTH, SCRIPT_MAX_SENDS,
+                                            SCRIPT_FRAME_POOL_MAX};
 const unsigned v2_retained_no_wear = CAPACITY_RETAINED_NO_WEAR;
 const unsigned v2_retained_max = RETAINED_MAX_VALUES;
 const unsigned v2_retained_interval_ms = RETAINED_INTERVAL_MS;
@@ -262,4 +275,154 @@ unsigned v2_sig_msg_idx(unsigned msg_and_flags)
     memset(&s, 0, sizeof(s));
     s.msg_and_flags = (uint16_t)msg_and_flags;
     return sig_msg_idx(&s);
+}
+
+/* Lookup tables of any shape (store v25): the commands, the tables they are and
+ * the report's ceilings past the sixteen, the limits, types and flags, the two
+ * records field by field, and the unit's own layout arithmetic. */
+const unsigned v2_lookup_cmds[4] = {CMD_WRITE_TABLE_DEF, CMD_READ_TABLE_DEF, CMD_WRITE_TABLE_DATA,
+                                    CMD_READ_TABLE_DATA};
+const unsigned v2_lookup_tables[5] = {ENGINE_TABLE_TABLES, ENGINE_TABLE_TABLE_DATA, MAX_TABLES,
+                                      MAX_TABLE_CHUNKS, CAPACITY_MORE_TABLES};
+const unsigned v2_lookup_limits[4] = {TABLE_MAX_SITES, TABLE_CHUNK_BYTES, TABLE_MAX_DPS,
+                                      TABLE_NO_INPUT};
+const unsigned v2_lookup_types[8] = {TABLE_TYPE_U8,  TABLE_TYPE_S8,  TABLE_TYPE_U16, TABLE_TYPE_S16,
+                                     TABLE_TYPE_U32, TABLE_TYPE_S32, TABLE_TYPE_F32, TABLE_TYPE_COUNT};
+const unsigned v2_lookup_flags[6] = {TABLEFLAG_ACTIVE, TABLEFLAG_X_INTERP, TABLEFLAG_Y_INTERP,
+                                     TABLEFLAG_Y_AXIS, TABLEFLAG_Z_AXIS, TABLEFLAG_Z_INTERP};
+const unsigned v2_table_def_size = sizeof(TableDef);
+const unsigned v2_table_def_offsets[18] = {
+    offsetof(TableDef, x_signal_idx), offsetof(TableDef, y_signal_idx),
+    offsetof(TableDef, z_signal_idx), offsetof(TableDef, dest_signal_idx),
+    offsetof(TableDef, first_chunk),  offsetof(TableDef, chunk_count),
+    offsetof(TableDef, flags),        offsetof(TableDef, x_count),
+    offsetof(TableDef, y_count),      offsetof(TableDef, z_count),
+    offsetof(TableDef, x_type),       offsetof(TableDef, y_type),
+    offsetof(TableDef, z_type),       offsetof(TableDef, value_type),
+    offsetof(TableDef, x_dps),        offsetof(TableDef, y_dps),
+    offsetof(TableDef, z_dps),        offsetof(TableDef, value_dps),
+};
+const unsigned v2_table_chunk_size = sizeof(TableChunk);
+const unsigned v2_capacity_more_at = offsetof(CapacityExtension, ceiling_more);
+const unsigned v2_lookup_ceilings[2] = {FLASH_CEIL_ROWS, FLASH_CEIL_TABLE_CHUNKS};
+/* The maths ops (2.0.12): where the report says how many a unit runs; how many
+ * this one does, the average's op and WRAP's. */
+const unsigned v2_capacity_math_at = offsetof(CapacityExtension, math_op_count);
+const unsigned v2_math_ops[3] = {MATH_OP_COUNT, MATH_OP_EMA, MATH_OP_WRAP};
+/* The gateway's functions (firmware 2.1.0, store v26): the message options'
+ * commands, table, record and spellings; the checksum rule's spellings and the
+ * six bytes it adds to the CRC8 record; the bus setup's idle time and the
+ * vehicle sleep device channels; the report's flags, its two new fields and
+ * the two new measures; and the maths ops with a memory. */
+const unsigned v2_msgopt_cmds[2] = {CMD_WRITE_MSG_OPTIONS, CMD_READ_MSG_OPTIONS};
+const unsigned v2_msgopt_table[3] = {ENGINE_TABLE_MSG_OPTIONS, MAX_MSG_OPTIONS, FLASH_NUM_TABLES};
+const unsigned v2_msgopt_flags[6] = {MSGOPT_ACTIVE,   MSGOPT_COUNTER,     MSGOPT_COUNTER_MOTOROLA,
+                                     MSGOPT_ID_MASK, MSGOPT_KEEP_LENGTH, MSGOPT_COUNTER_BITS_MAX};
+const unsigned v2_txmodes[4] = {TXMODE_NONE, TXMODE_ON_CHANGE, TXMODE_ON_EVENT, TXMODE_ON_RECEIPT};
+const unsigned v2_msgopt_size = sizeof(MessageOptionConfig);
+const unsigned v2_msgopt_offsets[14] = {
+    offsetof(MessageOptionConfig, msg_idx),       offsetof(MessageOptionConfig, flags),
+    offsetof(MessageOptionConfig, tx_mode),       offsetof(MessageOptionConfig, source),
+    offsetof(MessageOptionConfig, gap_ms),        offsetof(MessageOptionConfig, repeats),
+    offsetof(MessageOptionConfig, counter_bits),  offsetof(MessageOptionConfig, counter_start),
+    offsetof(MessageOptionConfig, counter_min),   offsetof(MessageOptionConfig, counter_max),
+    offsetof(MessageOptionConfig, counter_step),  offsetof(MessageOptionConfig, reserved),
+    offsetof(MessageOptionConfig, dest_signal_idx), offsetof(MessageOptionConfig, id_mask),
+};
+const unsigned v2_chk[7] = {CHKALGO_CRC,    CHKALGO_SUM,      CHKALGO_XOR,    CHKFLAG_NEGATE,
+                            CHKFLAG_MOTOROLA, CHKFLAG_NIBBLES, CHKFLAG_DATAID};
+const unsigned v2_chk_elems[4] = {CRC8_ELEM_LENGTH, CRC8_ELEM_DATAID, CRC8_DATAID_HIGH,
+                                  CRC8_DATAID_COUNT};
+const unsigned v2_crc8_rule_offsets[5] = {
+    offsetof(Crc8Config, algo_width), offsetof(Crc8Config, poly_hi), offsetof(Crc8Config, init_hi),
+    offsetof(Crc8Config, xor_hi),     offsetof(Crc8Config, start_bit),
+};
+unsigned v2_chk_algo_width(unsigned algo, unsigned bits) { return CHK_ALGO_WIDTH(algo, bits); }
+unsigned v2_chk_width(unsigned algo_width) { return CHK_WIDTH(algo_width); }
+const unsigned v2_control_can[2] = {sizeof(ControlCanPayload), offsetof(ControlCanPayload, idle_ms)};
+const unsigned v2_sleep_devch[5] = {DEVCH_ASLEEP, DEVCH_BUS_IDLE_BASE, DEVCH_EXT_END, DEVCH_EXT_COUNT,
+                                    DEVCH_SCRIPT_RUNNING};
+const unsigned v2_gateway_can[5] = {CAPACITY_CAN_TX_MODES, CAPACITY_CAN_ALIVE_COUNTERS,
+                                    CAPACITY_CAN_RX_ID_MASK, CAPACITY_CAN_BUS_SLEEP,
+                                    CAPACITY_CAN_FD_CLASSIC_DROP};
+const unsigned v2_crc8_algorithms = CAPACITY_CRC8_ALGORITHMS;
+const unsigned v2_device_event_log = CAPACITY_DEVICE_EVENT_LOG;
+const unsigned v2_capacity_gateway_at[2] = {offsetof(CapacityExtension, ceiling_options),
+                                            offsetof(CapacityExtension, device_features)};
+const unsigned v2_gateway_measures[3] = {ARENA_MEASURE_MSG_OPTION, ARENA_MEASURE_MATH,
+                                         ARENA_MEASURE_COUNT};
+const unsigned v2_memory_ops[5] = {MATH_OP_RATE, MATH_OP_SLEW, MATH_OP_HOLD, MATH_OP_MAXHOLD,
+                                   MATH_OP_MINHOLD};
+/* The diagnostic responder (2.1.0): its record's flag and the field it reads in
+ * place of pending_ms, the two message flags, and the report's. */
+const unsigned v2_diag[4] = {UDSFLAG_RESPONDER, MSGRX_DIAG_REQUEST, MSGTX_DIAG_RESPONSE,
+                             CAPACITY_CAN_DIAG_RESPONDER};
+const unsigned v2_diag_functional_at = offsetof(UdsConfig, functional_msg);
+const unsigned v2_diag_pending_at = offsetof(UdsConfig, pending_ms);
+/* A UDS request's channels over its bytes (2.1.0). */
+const unsigned v2_uds_request_channels = CAPACITY_CAN_UDS_REQUEST_CHANNELS;
+/* The event log (2.1.0): its commands, its kinds, the version's packing, and
+ * its header and records field by field. */
+const unsigned v2_evlog_cmds[3] = {CMD_READ_EVENT_LOG, CMD_CLEAR_EVENT_LOG, EVLOG_READ_MAX};
+const unsigned v2_evlog_kinds[13] = {
+    EVLOG_START,         EVLOG_CLEARED,     EVLOG_FIRMWARE,     EVLOG_CONFIG_SAVED,
+    EVLOG_CONFIG_REFUSED, EVLOG_BUS_OFF,    EVLOG_ERROR_PASSIVE, EVLOG_SUPPLY_LOW,
+    EVLOG_SUPPLY_RESTORED, EVLOG_SCRIPT_FAULT, EVLOG_ASLEEP,     EVLOG_AWAKE,
+    EVLOG_KIND_COUNT,
+};
+unsigned v2_evlog_version(unsigned major, unsigned minor, unsigned patch)
+{
+    return EVLOG_VERSION(major, minor, patch);
+}
+const unsigned v2_evlog_header[6] = {
+    sizeof(EventLogHeader),
+    offsetof(EventLogHeader, held), offsetof(EventLogHeader, capacity),
+    offsetof(EventLogHeader, first), offsetof(EventLogHeader, boot),
+    offsetof(EventLogHeader, time_s),
+};
+const unsigned v2_evlog_record[8] = {
+    sizeof(EventRecord),
+    offsetof(EventRecord, seq),  offsetof(EventRecord, time_s), offsetof(EventRecord, boot),
+    offsetof(EventRecord, kind), offsetof(EventRecord, bus),    offsetof(EventRecord, detail),
+    offsetof(EventRecord, check),
+};
+/* The PID controllers (2.1.0): their commands, table and flags, the record
+ * field by field, where the report keeps their ceiling and the measure their
+ * state takes the arena by. And a script's TABLE: its opcode, the version that
+ * brought it, and its imm packing a table's row and the Z input's register. */
+const unsigned v2_pid_cmds[2] = {CMD_WRITE_PID_CFG, CMD_READ_PID_CFG};
+const unsigned v2_pid_table[3] = {ENGINE_TABLE_PID, MAX_PID_CONTROLLERS, FLASH_NUM_TABLES};
+const unsigned v2_pid_flags[2] = {PIDFLAG_ACTIVE, PIDFLAG_D_ON_ERROR};
+const unsigned v2_pid_size = sizeof(PidConfig);
+const unsigned v2_pid_offsets[21] = {
+    offsetof(PidConfig, measure_idx), offsetof(PidConfig, dest_signal_idx),
+    offsetof(PidConfig, setpoint_idx), offsetof(PidConfig, kp_idx),
+    offsetof(PidConfig, ki_idx),      offsetof(PidConfig, kd_idx),
+    offsetof(PidConfig, ff_idx),      offsetof(PidConfig, enable_idx),
+    offsetof(PidConfig, track_idx),   offsetof(PidConfig, reset_idx),
+    offsetof(PidConfig, setpoint),    offsetof(PidConfig, kp),
+    offsetof(PidConfig, ki),          offsetof(PidConfig, kd),
+    offsetof(PidConfig, out_min),     offsetof(PidConfig, out_max),
+    offsetof(PidConfig, i_min),       offsetof(PidConfig, i_max),
+    offsetof(PidConfig, d_filter_s),  offsetof(PidConfig, deadband),
+    offsetof(PidConfig, flags),
+};
+const unsigned v2_pid_report[4] = {offsetof(CapacityExtension, ceiling_pid),
+                                   offsetof(CapacityExtension, pid_reserved), ARENA_MEASURE_PID,
+                                   ARENA_MEASURE_COUNT};
+const unsigned v2_script_table[3] = {SCRIPT_OP_TABLE, SCRIPT_VERSION_TABLES,
+                                     SCRIPT_TABLE_IMM(0x1234u, 0x3Fu)};
+
+unsigned v2_table_layout(const void *def, unsigned *x_off, unsigned *y_off, unsigned *z_off,
+                         unsigned *value_off)
+{
+    TableDef d;
+    uint32_t x = 0, y = 0, z = 0, v = 0;
+    memcpy(&d, def, sizeof(d));
+    const uint32_t bytes = tableLayout(&d, &x, &y, &z, &v);
+    *x_off = x;
+    *y_off = y;
+    *z_off = z;
+    *value_off = v;
+    return bytes;
 }

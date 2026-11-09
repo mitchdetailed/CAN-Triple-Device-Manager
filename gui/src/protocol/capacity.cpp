@@ -80,6 +80,15 @@ bool measureEntries(const PlanBudget &plan, int measure, const QVector<int> &cap
         *entries = qint64(plan.stageTables.size()) * (rows > 0 ? (rows + 31) / 32 : 1);
         return true;
     }
+    case ARENA_MEASURE_MSG_OPTION: // store v26
+        *entries = planEntry(capacities, int(DeviceTable::MsgOptions));
+        return true;
+    case ARENA_MEASURE_MATH: // store v26
+        *entries = planEntry(capacities, int(DeviceTable::Math));
+        return true;
+    case ARENA_MEASURE_PID: // store v26
+        *entries = planEntry(capacities, int(DeviceTable::Pid));
+        return true;
     default:
         return false;
     }
@@ -219,7 +228,9 @@ DeviceCapacity DeviceCapacity::builtIn()
     set(DeviceTable::Tables8x8Row, MAX_TABLE_8X8_ROWS, sizeof(Table8x8GridRow));
     set(DeviceTable::Integrators, MAX_INTEGRATORS, sizeof(IntegratorConfig));
     set(DeviceTable::Script, MAX_SCRIPT_CHUNKS, sizeof(ScriptChunk));
-    set(DeviceTable::Crc8, MAX_CRC8_MESSAGES, sizeof(Crc8Config));
+    // The CAN Triple's record, not ours: ours carries the 2.0's six bytes of
+    // store v26 after it (Crc8Config).
+    set(DeviceTable::Crc8, MAX_CRC8_MESSAGES, CRC8_1X_RECORD_BYTES);
     c.reported = false;
     return c;
 }
@@ -229,6 +240,8 @@ QJsonObject DeviceCapacity::toJson() const
     QJsonObject o;
     if (!label.isEmpty())
         o[QStringLiteral("label")] = label;
+    if (!firmware.isEmpty())
+        o[QStringLiteral("firmware")] = firmware;
     o[QStringLiteral("storeVersion")] = int(storeVersion);
     QJsonArray entries;
     for (const TableCapacity &t : tables)
@@ -261,6 +274,19 @@ QJsonObject DeviceCapacity::toJson() const
         o[QStringLiteral("crc8")] = QJsonObject{{QStringLiteral("features"), crc8Features}};
     if (canFeatures != 0)
         o[QStringLiteral("can")] = QJsonObject{{QStringLiteral("features"), canFeatures}};
+    if (mathOps != MATH_OP_COUNT_BEFORE_EMA)
+        o[QStringLiteral("maths")] = QJsonObject{{QStringLiteral("ops"), mathOps}};
+    if (deviceFeatures != 0)
+        o[QStringLiteral("device")] = QJsonObject{{QStringLiteral("features"), deviceFeatures}};
+    if (scriptVersion > 1) {
+        QJsonObject script = o[QStringLiteral("script")].toObject();
+        script[QStringLiteral("version")] = scriptVersion;
+        script[QStringLiteral("links")] = scriptMaxLinks;
+        script[QStringLiteral("depth")] = scriptMaxDepth;
+        script[QStringLiteral("sends")] = scriptMaxSends;
+        script[QStringLiteral("pool")] = scriptFramePool;
+        o[QStringLiteral("script")] = script;
+    }
     if (labelBytes != 0) {
         QJsonObject labels{{QStringLiteral("bytes"), labelBytes}};
         if (labelFlags != 0)
@@ -306,6 +332,7 @@ bool DeviceCapacity::fromJson(const QJsonObject &object, DeviceCapacity *out)
     if (!object.contains(QStringLiteral("tables")))
         return false;
     out->label = object[QStringLiteral("label")].toString();
+    out->firmware = object[QStringLiteral("firmware")].toString();
     out->storeVersion = quint16(object[QStringLiteral("storeVersion")].toInt());
     for (const QJsonValue &v : object[QStringLiteral("tables")].toArray()) {
         const QJsonArray pair = v.toArray();
@@ -322,10 +349,21 @@ bool DeviceCapacity::fromJson(const QJsonObject &object, DeviceCapacity *out)
     out->scriptBudget = qMax(0, script[QStringLiteral("budget")].toInt());
     for (const QJsonValue &v : script[QStringLiteral("costs")].toArray())
         out->scriptCosts.append(char(quint8(qBound(0, v.toInt(), 255))));
+    out->scriptVersion = qBound(1, script[QStringLiteral("version")].toInt(1), 255);
+    out->scriptMaxLinks = qBound(0, script[QStringLiteral("links")].toInt(), 255);
+    out->scriptMaxDepth = qBound(0, script[QStringLiteral("depth")].toInt(), 255);
+    out->scriptMaxSends = qBound(0, script[QStringLiteral("sends")].toInt(), 255);
+    out->scriptFramePool = qBound(0, script[QStringLiteral("pool")].toInt(), 0xFFFF);
     out->crc8Features = qBound(
         0, object[QStringLiteral("crc8")].toObject()[QStringLiteral("features")].toInt(), 0xFFFF);
     out->canFeatures = qBound(
         0, object[QStringLiteral("can")].toObject()[QStringLiteral("features")].toInt(), 0xFFFF);
+    out->mathOps = qBound(1,
+                          object[QStringLiteral("maths")].toObject()[QStringLiteral("ops")].toInt(
+                              MATH_OP_COUNT_BEFORE_EMA),
+                          255);
+    out->deviceFeatures = qBound(
+        0, object[QStringLiteral("device")].toObject()[QStringLiteral("features")].toInt(), 0xFFFF);
     out->labelBytes = qBound(
         0, object[QStringLiteral("labels")].toObject()[QStringLiteral("bytes")].toInt(), 255);
     out->labelFlags = qBound(
@@ -483,6 +521,10 @@ QString deviceTableName(DeviceTable table)
     case DeviceTable::Script: return QStringLiteral("script chunks");
     case DeviceTable::Crc8: return QStringLiteral("CRC8 rules");
     case DeviceTable::Uds: return QStringLiteral("UDS requests");
+    case DeviceTable::TableDefs: return QStringLiteral("lookup tables");
+    case DeviceTable::TableData: return QStringLiteral("lookup table data chunks");
+    case DeviceTable::MsgOptions: return QStringLiteral("message options");
+    case DeviceTable::Pid: return QStringLiteral("PID controllers");
     }
     return QStringLiteral("table %1").arg(int(table));
 }
@@ -564,6 +606,24 @@ bool parseCapacityReport(const QByteArray &bytes, DeviceCapacity *out)
             plan.refBytes = u16(offsetof(CapacityExtension, ref_bytes));
             for (int i = 0; i < qMin(count, CAPACITY_MAX_TABLES); ++i)
                 plan.ceiling.append(u16(offsetof(CapacityExtension, ceiling) + size_t(i) * 2));
+            // The tables past the sixteenth (store v25) have theirs appended to
+            // the block; one that ends before a ceiling gives that table none.
+            constexpr int kMoreAt = int(offsetof(CapacityExtension, ceiling_more));
+            for (int i = CAPACITY_MAX_TABLES;
+                 i < qMin(count, CAPACITY_MAX_TABLES + CAPACITY_MORE_TABLES); ++i) {
+                const int off = kMoreAt + (i - CAPACITY_MAX_TABLES) * 2;
+                plan.ceiling.append(size >= off + 2 ? u16(size_t(off)) : 0);
+            }
+            // The nineteenth table's (store v26, the message options), appended
+            // later still.
+            constexpr int kOptionsAt = int(offsetof(CapacityExtension, ceiling_options));
+            if (count > int(DeviceTable::MsgOptions))
+                plan.ceiling.append(size >= kOptionsAt + 2 ? u16(size_t(kOptionsAt)) : 0);
+            // And the twentieth's (the PID controllers), after the device's
+            // features.
+            constexpr int kPidAt = int(offsetof(CapacityExtension, ceiling_pid));
+            if (count > int(DeviceTable::Pid))
+                plan.ceiling.append(size >= kPidAt + 2 ? u16(size_t(kPidAt)) : 0);
             plan.measureCount = q[offsetof(CapacityExtension, measure_count)];
             const int stages =
                 qMin(int(q[offsetof(CapacityExtension, stage_count)]), CAPACITY_MAX_STAGES);
@@ -575,7 +635,10 @@ bool parseCapacityReport(const QByteArray &bytes, DeviceCapacity *out)
                 const size_t s = offsetof(CapacityExtension, slice) + size_t(i) * sizeof(CapacitySlice);
                 plan.slices.append(PlanBudget::Slice{q[s], qMax(1, int(q[s + 1])), u16(s + 2)});
             }
-            if (size >= int(sizeof(CapacityExtension)) && (plan.flags & CAPACITY_PLAN_TX_QUEUES)) {
+            // To the end of the queues' fields, not of the struct: a block
+            // from before store v25 ends there, without ceiling_more.
+            constexpr int kQueuesEnd = int(offsetof(CapacityExtension, tx_queue_reserved)) + 1;
+            if (size >= kQueuesEnd && (plan.flags & CAPACITY_PLAN_TX_QUEUES)) {
                 plan.txQueueFloor = u16(offsetof(CapacityExtension, tx_queue_floor));
                 plan.txQueueEntryOverhead = q[offsetof(CapacityExtension, tx_queue_entry_overhead)];
             } else {
@@ -583,6 +646,42 @@ bool parseCapacityReport(const QByteArray &bytes, DeviceCapacity *out)
             }
             if (!out->plansTables())
                 out->plan = PlanBudget{}; // stated, but not taken: as none
+        }
+        // The maths ops (firmware 2.0.12): a block that ends before them runs
+        // 0 .. MATH_OP_WRAP, as every firmware before it did.
+        constexpr int kMathAt = int(offsetof(CapacityExtension, math_op_count));
+        if (size >= kMathAt + 1 && p[at + kMathAt] != 0)
+            out->mathOps = p[at + kMathAt];
+        // What the unit does beside its tables (firmware 2.1.0): a block that
+        // ends before it does none of it.
+        constexpr int kDeviceAt = int(offsetof(CapacityExtension, device_features));
+        if (size >= kDeviceAt + 2)
+            out->deviceFeatures = qFromLittleEndian<quint16>(p + at + kDeviceAt);
+        // The device script's version and frame buffers (firmware 2.0.12),
+        // whole or not at all: a block that ends before them runs version 1.
+        // The frame opcodes' costs join the cost table at their opcodes, past
+        // the 1s of the opcodes between (0x30..0x3F), so the one table the
+        // compiler, the listing and the simulator charge from has them.
+        constexpr int kFramesAt = int(offsetof(CapacityExtension, script_version));
+        constexpr int kFrameCostsAt = int(offsetof(CapacityExtension, script_frame_op_costs));
+        if (size >= kFrameCostsAt && p[at + kFramesAt] >= 1) {
+            const quint8 *q = p + at;
+            out->scriptVersion = q[kFramesAt];
+            out->scriptMaxLinks = q[offsetof(CapacityExtension, script_max_links)];
+            out->scriptMaxDepth = q[offsetof(CapacityExtension, script_max_depth)];
+            out->scriptMaxSends = q[offsetof(CapacityExtension, script_max_sends)];
+            out->scriptFramePool =
+                qFromLittleEndian<quint16>(q + offsetof(CapacityExtension, script_frame_pool));
+            const int frameOps =
+                qMin(int(q[offsetof(CapacityExtension, script_frame_op_count)]),
+                     qMin(size - kFrameCostsAt, CAPACITY_SCRIPT_FRAME_OPS));
+            if (out->scriptFrames() && frameOps > 0 && !out->scriptCosts.isEmpty()) {
+                if (out->scriptCosts.size() < SCRIPT_FRAME_OPCODE_FIRST)
+                    out->scriptCosts.append(
+                        QByteArray(SCRIPT_FRAME_OPCODE_FIRST - out->scriptCosts.size(), char(1)));
+                out->scriptCosts.truncate(SCRIPT_FRAME_OPCODE_FIRST);
+                out->scriptCosts.append(bytes.mid(at + kFrameCostsAt, frameOps));
+            }
         }
     }
     out->storeVersion = qFromLittleEndian<quint16>(p + 2);

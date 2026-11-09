@@ -102,6 +102,25 @@ struct DeviceTables {
     // store v23): one record per UdsRequest section, naming its request and
     // response messages in `messages`. Empty for any other target.
     QVector<UdsConfig> uds;
+    // Lookup tables of any shape (wire_structs.h, LOOKUP TABLES; a CAN Triple
+    // 2.0 from store v25): a Def per table, and the 32-byte chunks its numbers
+    // are kept in, a table's consecutive from its Def's first_chunk. Every
+    // table of a document mapped for such a target goes here; for any other
+    // target the tables go as the 2x16 and 8x8 records above, and these are
+    // empty.
+    QVector<TableDef> tableDefs;
+    QVector<TableChunk> tableData;
+    // MESSAGE OPTIONS (wire_structs.h; a CAN Triple 2.0 from store v26,
+    // firmware 2.1.0): one record per message that does more than its record
+    // says — sent on a change, on an event or on receipt, an alive counter, a
+    // received identifier's mask — in msg_idx order, bound to `messages` by
+    // index like the CRC8 rules and filled in the same walk. Empty for any
+    // other target, which the mapper refuses those sections for.
+    QVector<MessageOptionConfig> msgOptions;
+    // PID CONTROLLERS (wire_structs.h; a CAN Triple 2.0 from store v26,
+    // firmware 2.1.0): one record per active controller of the document, in
+    // its order. Empty for any other target, which the mapper refuses them for.
+    QVector<PidConfig> pid;
     // v16: the four document-wide message passwords. Not a table - one record
     // that rides in the config header, like deviceChannels. Every marked message
     // names one of these by slot instead of carrying a key of its own.
@@ -145,6 +164,11 @@ struct MappingResult {
     DeviceTables tables;
     QHash<int, QString> signalToChannel;          // signal idx -> channel name
     QHash<QString, int> channelToSignal;          // lower-case name -> signal idx
+    // Message row -> the Communications section it came from, whole (the
+    // records' labels may be clipped). A UDS request's two messages both name
+    // its section. What a device script names a message by (buffer() and
+    // message(), script_compiler.h).
+    QHash<int, QString> messageToSection;
     QStringList errors;                           // blocking problems
     QStringList warnings;
     // The configuration READS an extended device channel (firmware 1.0.15,
@@ -183,6 +207,12 @@ bool readValueNameSlot(const QByteArray &slot, int *signal, qint32 *value, QStri
 void mapFromDevice(const DeviceTables &tables, Configuration &config,
                    QStringList *notes = nullptr,
                    const QVector<ControlCanPayload> &busSetup = {});
+
+// The three buses' CONTROL_CAN records (bus 1..3) for a configuration's bus
+// settings: mode, rates, termination and (vehicle sleep, a CAN Triple 2.0 from
+// 2.1.0) the idle time. A Send sends each unit as much of a record as it
+// takes (config_transfer.cpp).
+QVector<ControlCanPayload> busSetupsOf(const BusConfig bus[3]);
 
 // Records per table, indexed by DeviceTable — the sizes a Send writes. A
 // sealed package records these in its policy so the unit can be checked

@@ -54,6 +54,60 @@ bool script_exec_running(void);
 
 float script_exec_state(uint16_t idx);
 
+#if SCRIPT_FRAMES
+
+typedef struct {
+    uint8_t (*send)(uint16_t msg, const uint8_t *data, uint8_t bytes, uint8_t allowed);
+} ScriptFrameHost;
+
+void script_exec_set_frame_host(const ScriptFrameHost *host);
+
+void script_exec_set_pool(void *mem, uint32_t bytes);
+
+#define SCRIPT_CAPTURE_EXTENDED 0x01u
+#define SCRIPT_CAPTURE_FD       0x02u
+void script_exec_capture(uint16_t msg, uint32_t can_id, uint8_t flags, const uint8_t *data,
+                         uint8_t len);
+
+uint8_t script_exec_frames_held(uint8_t link);
+uint32_t script_exec_frames_lost(uint8_t link);
+
+uint8_t script_frames_set_pool(void *mem, uint32_t bytes);
+uint8_t script_frames_adopt(const void *image);
+void script_frames_clear(void);
+void script_frames_begin_tick(void);
+void script_frames_stop(void);
+void script_frames_exec(const ScriptInstr *in, float *regs);
+
+#define SCRIPT_TABLE_U8   0u
+#define SCRIPT_TABLE_S8   1u
+#define SCRIPT_TABLE_U16  2u
+#define SCRIPT_TABLE_S16  3u
+#define SCRIPT_TABLE_U32  4u
+#define SCRIPT_TABLE_S32  5u
+#define SCRIPT_TABLE_F32  6u
+
+typedef struct {
+    const uint8_t *sites[3];
+    const uint8_t *values;
+    uint8_t axes;
+    uint8_t count[3];
+    uint8_t type[3];
+    uint8_t dps[3];
+    uint8_t value_type;
+    uint8_t value_dps;
+    uint8_t interp;
+} ScriptTableShape;
+
+float script_table_eval(const ScriptTableShape *t, float x, float y, float z);
+
+typedef struct {
+    bool (*lookup)(uint16_t table, float x, float y, float z, float *out);
+} ScriptTableHost;
+
+void script_exec_set_table_host(const ScriptTableHost *host);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

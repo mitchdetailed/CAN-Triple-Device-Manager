@@ -2,6 +2,7 @@
 
 #include "../model/channel_catalog.h"
 #include "../model/configuration.h"
+#include "../model/lookup_table.h"
 #include "../model/validation.h"
 #include "../protocol/wire_structs.h"
 
@@ -628,6 +629,8 @@ void pushSectionScalars(lua_State *L, const CommsSection &s)
     setBool(L, "editLocked", s.isEditLocked());
     if (s.isTransmit() || s.isUds()) {
         setBool(L, "cyclic", s.cyclic);
+        if (s.isTransmit())
+            setBool(L, "scriptSent", s.scriptSent); // sent by the device script alone
         setInt(L, "rateHz", s.transmitRateHz);
         // Named by the condition's output channel, like everything else a
         // section references — see CommsSection::transmitCondition.
@@ -740,6 +743,7 @@ void applySectionFields(lua_State *L, int idx, CommsSection &s)
                    align.toUtf8().constData());
     }
     s.cyclic = fieldBool(L, idx, "cyclic", s.cyclic);
+    s.scriptSent = s.isTransmit() && fieldBool(L, idx, "scriptSent", s.scriptSent);
     s.transmitRateHz = fieldInt(L, idx, "rateHz", s.transmitRateHz);
     s.transmitCondition = fieldString(L, idx, "transmitCondition", s.transmitCondition);
     s.receiveTimeoutMs = fieldInt(L, idx, "timeoutMs", s.receiveTimeoutMs);
@@ -939,8 +943,10 @@ int opFromArg(lua_State *L, int idx, const char *key)
         luaL_error(L, "'%s' must be a number or an op name string", key);
     }
     lua_pop(L, 1);
-    if (op < 0 || op > MATH_OP_WRAP) {
-        luaL_error(L, "math op %d is out of range 0..%d", op, MATH_OP_WRAP);
+    // Every op this program knows, EMA included: one the target does not run
+    // is Check Channels' to refuse, as it is when the dialog makes it.
+    if (op < 0 || op >= MATH_OP_COUNT) {
+        luaL_error(L, "math op %d is out of range 0..%d", op, MATH_OP_COUNT - 1);
     }
     return op;
 }
@@ -1099,33 +1105,93 @@ int l_integrators(lua_State *L)
     return 1;
 }
 
-int l_tables2x16(lua_State *L)
+// The PID controllers (schema 28): what each drives and what it measures.
+int l_pids(lua_State *L)
 {
-    const QList<Table2x16Row> &rows = cfg(L)->table2x16Rows;
+    const QList<PidRow> &rows = cfg(L)->pidRows;
     lua_createtable(L, rows.size(), 0);
     for (int i = 0; i < rows.size(); ++i) {
-        lua_createtable(L, 0, 4);
+        lua_createtable(L, 0, 3);
         setStr(L, "output", rows[i].outputChannel);
-        setStr(L, "xChannel", rows[i].xChannel);
-        setInt(L, "sites", rows[i].xSites.size());
+        setStr(L, "measure", rows[i].measureChannel);
         setBool(L, "active", rows[i].active);
         lua_rawseti(L, -2, i + 1);
     }
     return 1;
 }
 
-int l_tables8x8(lua_State *L)
+// Every table (schema 26): its shape, its size, and each axis's channel and the
+// type its sites are kept in.
+int l_tables(lua_State *L)
 {
-    const QList<Table8x8Row> &rows = cfg(L)->table8x8Rows;
+    const Configuration *c = cfg(L);
+    const QList<LookupTable> &rows = c->tables;
     lua_createtable(L, rows.size(), 0);
     for (int i = 0; i < rows.size(); ++i) {
-        lua_createtable(L, 0, 5);
-        setStr(L, "output", rows[i].outputChannel);
-        setStr(L, "xChannel", rows[i].xChannel);
-        setStr(L, "yChannel", rows[i].yChannel);
-        setInt(L, "cells", rows[i].outputs.size());
-        setBool(L, "active", rows[i].active);
+        const LookupTable &t = rows[i];
+        lua_createtable(L, 0, 17);
+        setInt(L, "axes", t.axes);
+        setStr(L, "output", t.outputChannel);
+        const TableNumberType values = tableValueType(*c, t); // the output channel's own
+        setStr(L, "dataType", values.dataType);
+        setInt(L, "decimals", values.decimalPlaces);
+        setStr(L, "xChannel", t.x.channel);
+        setInt(L, "xSites", t.xCount());
+        setStr(L, "xType", resolveAxisType(*c, t.x).dataType);
+        setBool(L, "xDefault", t.x.channelType);
+        if (t.hasY()) {
+            setStr(L, "yChannel", t.y.channel);
+            setInt(L, "ySites", t.yCount());
+            setStr(L, "yType", resolveAxisType(*c, t.y).dataType);
+            setBool(L, "yDefault", t.y.channelType);
+        }
+        if (t.hasZ()) {
+            setStr(L, "zChannel", t.z.channel);
+            setInt(L, "zSites", t.zCount());
+            setStr(L, "zType", resolveAxisType(*c, t.z).dataType);
+            setBool(L, "zDefault", t.z.channelType);
+        }
+        setBool(L, "active", t.active);
         lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+// The two calls scripts written for the 2x16 and the 8x8 make, kept: the
+// 1-axis tables, and the 2-axis ones, in the fields they had.
+int l_tables2x16(lua_State *L)
+{
+    const QList<LookupTable> &rows = cfg(L)->tables;
+    lua_createtable(L, 0, 0);
+    int n = 0;
+    for (const LookupTable &t : rows) {
+        if (t.axes != 1)
+            continue;
+        lua_createtable(L, 0, 4);
+        setStr(L, "output", t.outputChannel);
+        setStr(L, "xChannel", t.x.channel);
+        setInt(L, "sites", t.xCount());
+        setBool(L, "active", t.active);
+        lua_rawseti(L, -2, ++n);
+    }
+    return 1;
+}
+
+int l_tables8x8(lua_State *L)
+{
+    const QList<LookupTable> &rows = cfg(L)->tables;
+    lua_createtable(L, 0, 0);
+    int n = 0;
+    for (const LookupTable &t : rows) {
+        if (t.axes != 2)
+            continue;
+        lua_createtable(L, 0, 5);
+        setStr(L, "output", t.outputChannel);
+        setStr(L, "xChannel", t.x.channel);
+        setStr(L, "yChannel", t.y.channel);
+        setInt(L, "cells", t.values.size());
+        setBool(L, "active", t.active);
+        lua_rawseti(L, -2, ++n);
     }
     return 1;
 }
@@ -1189,6 +1255,8 @@ void installConfigBindings(lua_State *L, BindingContext *context)
         { "counters", l_counters },
         { "timers", l_timers },
         { "integrators", l_integrators },
+        { "pids", l_pids },
+        { "tables", l_tables },
         { "tables2x16", l_tables2x16 },
         { "tables8x8", l_tables8x8 },
         { "validate", l_validate },

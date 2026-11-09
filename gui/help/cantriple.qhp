@@ -17,8 +17,9 @@
                 <section title="Communications: Messages &amp; Sections" ref="pages/communications.html">
                     <section title="Channels" ref="pages/channels.html"/>
                     <section title="Data Types &amp; Decimal Places" ref="pages/datatypes.html"/>
-                    <section title="DBC Import" ref="pages/dbc-import.html"/>
+                    <section title="DBC Import &amp; Export" ref="pages/dbc-import.html"/>
                     <section title="Message Relays" ref="pages/relays.html"/>
+                    <section title="Gateway Functions" ref="pages/gateway.html"/>
                 </section>
                 <section title="Math Channels &amp; Calculations" ref="pages/math-channels.html">
                     <section title="User Conditions" ref="pages/conditions.html"/>
@@ -27,6 +28,7 @@
                     <section title="Up/Down Counters" ref="pages/counters.html"/>
                     <section title="Timers" ref="pages/timers.html"/>
                     <section title="Integrators" ref="pages/integrators.html"/>
+                    <section title="PID Controllers" ref="pages/pid.html"/>
                     <section title="Device Scripts" ref="pages/device-scripts.html"/>
                 </section>
                 <section title="Order &amp; Timing of Operations" ref="pages/engine.html"/>
@@ -128,6 +130,34 @@
             <keyword name="DBC" ref="pages/dbc-import.html"/>
             <keyword name="DBC Import" ref="pages/dbc-import.html"/>
             <keyword name="Import DBC" ref="pages/dbc-import.html"/>
+            <keyword name="Export DBC" ref="pages/dbc-import.html#export"/>
+            <keyword name="DBC export" ref="pages/dbc-import.html#export"/>
+            <!-- Gateway functions (CAN Triple 2.0, firmware 2.1.0) -->
+            <keyword name="Gateway Functions" ref="pages/gateway.html"/>
+            <keyword name="On Change" ref="pages/gateway.html#tx-modes"/>
+            <keyword name="On Event" ref="pages/gateway.html#tx-modes"/>
+            <keyword name="On Receipt" ref="pages/gateway.html#tx-modes"/>
+            <keyword name="On Request" ref="pages/gateway.html#answers"/>
+            <keyword name="heartbeat" ref="pages/gateway.html#tx-modes"/>
+            <keyword name="transmit period" ref="pages/gateway.html#period"/>
+            <keyword name="alive counter" ref="pages/gateway.html#counter"/>
+            <keyword name="rolling counter" ref="pages/gateway.html#counter"/>
+            <keyword name="identifier mask" ref="pages/gateway.html#id-mask"/>
+            <keyword name="J1939" ref="pages/gateway.html#id-mask"/>
+            <keyword name="checksum algorithms" ref="pages/gateway.html#checksum"/>
+            <keyword name="CRC-16" ref="pages/gateway.html#checksum"/>
+            <keyword name="AUTOSAR E2E" ref="pages/gateway.html#checksum"/>
+            <keyword name="vehicle sleep" ref="pages/gateway.html#sleep"/>
+            <keyword name="bus sleep" ref="pages/gateway.html#sleep"/>
+            <keyword name="Device Asleep" ref="pages/gateway.html#sleep"/>
+            <keyword name="Idle Time" ref="pages/gateway.html#sleep"/>
+            <keyword name="CAN FD to classic" ref="pages/gateway.html#fd-classic"/>
+            <keyword name="diagnostic answer" ref="pages/gateway.html#answers"/>
+            <keyword name="ECU emulation" ref="pages/gateway.html#answers"/>
+            <keyword name="OBD-II" ref="pages/gateway.html#obd"/>
+            <keyword name="PID" ref="pages/gateway.html#obd"/>
+            <keyword name="VIN" ref="pages/gateway.html#obd"/>
+            <keyword name="UDS request channels" ref="pages/gateway.html#uds-channels"/>
             <keyword name="factor and offset" ref="pages/dbc-import.html"/>
 
             <!-- Relays -->
@@ -219,6 +249,15 @@
             <keyword name="rate accumulator" ref="pages/integrators.html"/>
             <keyword name="preserve" ref="pages/integrators.html"/>
             <keyword name="flash wear" ref="pages/integrators.html"/>
+            <keyword name="PID Controllers" ref="pages/pid.html"/>
+            <keyword name="closed loop" ref="pages/pid.html"/>
+            <keyword name="anti-windup" ref="pages/pid.html"/>
+            <keyword name="gain scheduling" ref="pages/pid.html"/>
+            <keyword name="feed-forward" ref="pages/pid.html"/>
+            <keyword name="Invert table" ref="pages/tables.html#invert"/>
+            <keyword name="inverse table" ref="pages/tables.html#invert"/>
+            <keyword name="table() in a script" ref="pages/device-scripts.html#tables"/>
+            <keyword name="Device Script Running" ref="pages/device-scripts.html#running"/>
 
             <!-- Order & timing. "order of operations" and its synonyms all
                  land on the one page that answers them; "latency" and
@@ -242,6 +281,11 @@
 
             <!-- Monitoring -->
             <keyword name="Monitor Channels" ref="pages/monitor.html"/>
+            <keyword name="Live Plot" ref="pages/monitor.html#plot"/>
+            <keyword name="plot" ref="pages/monitor.html#plot"/>
+            <keyword name="Event Log" ref="pages/online.html#event-log"/>
+            <keyword name="bus-off" ref="pages/online.html#event-log"/>
+            <keyword name="reset reason" ref="pages/online.html#event-log"/>
             <keyword name="live values" ref="pages/monitor.html"/>
             <keyword name="CAN Viewer" ref="pages/monitor.html"/>
             <keyword name="bus filter" ref="pages/monitor.html"/>
@@ -315,6 +359,11 @@
             <keyword name="bytecode" ref="pages/device-scripts.html"/>
             <keyword name="state()" ref="pages/device-scripts.html"/>
             <keyword name="Lua subset" ref="pages/device-scripts.html"/>
+            <keyword name="bitwise operators" ref="pages/device-scripts.html#bitwise"/>
+            <keyword name="script functions" ref="pages/device-scripts.html#functions"/>
+            <keyword name="rate of change" ref="pages/math-channels.html#memory"/>
+            <keyword name="slew limit" ref="pages/math-channels.html#memory"/>
+            <keyword name="peak hold" ref="pages/math-channels.html#memory"/>
 
             <!-- Fleet identity / access control -->
             <keyword name="Firmware License Manager" ref="pages/licensing.html"/>
@@ -370,6 +419,7 @@
             <file>pages/datatypes.html</file>
             <file>pages/dbc-import.html</file>
             <file>pages/relays.html</file>
+            <file>pages/gateway.html</file>
             <file>pages/math-channels.html</file>
             <file>pages/conditions.html</file>
             <file>pages/constants.html</file>
@@ -377,6 +427,7 @@
             <file>pages/counters.html</file>
             <file>pages/timers.html</file>
             <file>pages/integrators.html</file>
+            <file>pages/pid.html</file>
             <file>pages/device-scripts.html</file>
             <file>pages/engine.html</file>
             <file>pages/monitor.html</file>

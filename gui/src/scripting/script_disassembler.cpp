@@ -50,10 +50,91 @@ QString signalRef(quint32 imm, const QHash<quint16, QString> &channelNames)
     return name.isEmpty() ? slot : QStringLiteral("%1 (%2)").arg(slot, name);
 }
 
+// A frame instruction's link, "L0", and a field's "L0, 8, 7".
+QString linkRef(quint32 imm)
+{
+    return QStringLiteral("L%1").arg(imm & 0xFFu);
+}
+
+QString fieldRef(quint32 imm)
+{
+    return QStringLiteral("%1, %2, %3")
+        .arg(linkRef(imm))
+        .arg(SCRIPT_FIELD_START(imm))
+        .arg(SCRIPT_FIELD_LENGTH(imm));
+}
+
+// A frame opcode (FRAMES, script_vm.h) in the Lua it was written as: the
+// function's name and its arguments, so the listing reads like the script.
+void describeFrameOp(const ScriptInstr &in, ScriptListingLine *line)
+{
+    const bool motorola = (in.imm & SCRIPT_FIELD_MOTOROLA) != 0;
+    const bool isSigned = (in.imm & SCRIPT_FIELD_SIGNED) != 0;
+    switch (in.op) {
+    case SCRIPT_OP_RXCOUNT:
+        line->mnemonic = QStringLiteral("RXCOUNT");
+        line->operands = QStringLiteral("%1 = count(%2)").arg(reg(in.dst), linkRef(in.imm));
+        break;
+    case SCRIPT_OP_RXBYTE:
+        line->mnemonic = QStringLiteral("RXBYTE");
+        line->operands = QStringLiteral("%1 = byte(%2, %3)").arg(reg(in.dst), linkRef(in.imm),
+                                                                 reg(in.b));
+        break;
+    case SCRIPT_OP_RXBITS:
+        line->mnemonic = QStringLiteral("RXBITS");
+        line->operands = QStringLiteral("%1 = %2%3(%4)")
+                             .arg(reg(in.dst),
+                                  isSigned ? QStringLiteral("sbits") : QStringLiteral("bits"),
+                                  motorola ? QStringLiteral("m") : QString(), fieldRef(in.imm));
+        break;
+    case SCRIPT_OP_RXID:
+        line->mnemonic = QStringLiteral("RXID");
+        line->operands = QStringLiteral("%1 = id(%2)").arg(reg(in.dst), linkRef(in.imm));
+        break;
+    case SCRIPT_OP_RXLEN:
+        line->mnemonic = QStringLiteral("RXLEN");
+        line->operands = QStringLiteral("%1 = length(%2)").arg(reg(in.dst), linkRef(in.imm));
+        break;
+    case SCRIPT_OP_RXPOP:
+        line->mnemonic = QStringLiteral("RXPOP");
+        line->operands = QStringLiteral("pop(%1)").arg(linkRef(in.imm));
+        break;
+    case SCRIPT_OP_RXLOST:
+        line->mnemonic = QStringLiteral("RXLOST");
+        line->operands = QStringLiteral("%1 = lost(%2)").arg(reg(in.dst), linkRef(in.imm));
+        break;
+    case SCRIPT_OP_TXBYTE:
+        line->mnemonic = QStringLiteral("TXBYTE");
+        line->operands = QStringLiteral("setByte(%1, %2, %3)")
+                             .arg(linkRef(in.imm), reg(in.b), reg(in.a));
+        break;
+    case SCRIPT_OP_TXBITS:
+        line->mnemonic = QStringLiteral("TXBITS");
+        line->operands = QStringLiteral("setBits%1(%2, %3)")
+                             .arg(motorola ? QStringLiteral("m") : QString(), fieldRef(in.imm),
+                                  reg(in.a));
+        break;
+    case SCRIPT_OP_TXSEND:
+        line->mnemonic = QStringLiteral("TXSEND");
+        line->operands = QStringLiteral("%1 = send(%2)").arg(reg(in.dst), linkRef(in.imm));
+        break;
+    case SCRIPT_OP_TXCLEAR:
+        line->mnemonic = QStringLiteral("TXCLEAR");
+        line->operands = QStringLiteral("clear(%1)").arg(linkRef(in.imm));
+        break;
+    default:
+        line->mnemonic = QStringLiteral("?");
+        line->operands = QStringLiteral("unknown opcode 0x%1").arg(in.op, 2, 16, QLatin1Char('0'));
+        break;
+    }
+}
+
 } // namespace
 
 ScriptListing disassembleScriptImage(const QByteArray &image,
-                                     const QHash<quint16, QString> &channelNames)
+                                     const QHash<quint16, QString> &channelNames,
+                                     const QHash<quint16, QString> &messageNames,
+                                     const QHash<quint16, QString> &tableNames)
 {
     ScriptListing out;
     out.maxInstructions = int(SCRIPT_MAX_INSTRUCTIONS);
@@ -84,6 +165,33 @@ ScriptListing disassembleScriptImage(const QByteArray &image,
     out.instructionCount = int(header.code_bytes / SCRIPT_INSTR_SIZE);
     out.hasTickEntry = header.entry_tick != SCRIPT_NO_ENTRY;
     out.entryTick = out.hasTickEntry ? int(header.entry_tick) : 0;
+    out.version = header.version;
+
+    // The links, after the code (the verifier has proved them there).
+    for (quint32 k = 0; header.version >= SCRIPT_VERSION_FRAMES && k < header.links; ++k) {
+        ScriptLink link{};
+        std::memcpy(&link,
+                    image.constData() + sizeof(ScriptHeader) + header.code_bytes
+                        + k * sizeof(ScriptLink),
+                    sizeof(link));
+        const QString name = messageNames.value(link.msg);
+        const QString message = name.isEmpty()
+                                    ? QStringLiteral("message %1").arg(link.msg + 1)
+                                    : QStringLiteral("message %1 (%2)").arg(link.msg + 1).arg(name);
+        out.links.append(link.kind == SCRIPT_LINK_RX
+                             ? QCoreApplication::translate(
+                                   "ct::ScriptDisassembler",
+                                   "L%1  buffer of %2: %3 frames of %4 bytes")
+                                   .arg(k)
+                                   .arg(message)
+                                   .arg(link.depth)
+                                   .arg(link.bytes)
+                             : QCoreApplication::translate("ct::ScriptDisassembler",
+                                                           "L%1  %2 to send: %3 bytes")
+                                   .arg(k)
+                                   .arg(message)
+                                   .arg(link.bytes));
+    }
 
     for (int i = 0; i < out.instructionCount; ++i) {
         ScriptInstr instr{};
@@ -161,6 +269,35 @@ ScriptListing disassembleScriptImage(const QByteArray &image,
             case SCRIPT_OP_HALT:
                 line.mnemonic = QStringLiteral("HALT");
                 break;
+            case SCRIPT_OP_RXCOUNT:
+            case SCRIPT_OP_RXBYTE:
+            case SCRIPT_OP_RXBITS:
+            case SCRIPT_OP_RXID:
+            case SCRIPT_OP_RXLEN:
+            case SCRIPT_OP_RXPOP:
+            case SCRIPT_OP_RXLOST:
+            case SCRIPT_OP_TXBYTE:
+            case SCRIPT_OP_TXBITS:
+            case SCRIPT_OP_TXSEND:
+            case SCRIPT_OP_TXCLEAR:
+                describeFrameOp(instr, &line);
+                break;
+            case SCRIPT_OP_TABLE: {
+                // Version 3 (TABLES): the table's row, numbered from 1 as the
+                // Tables window lists them, and the three input registers; an
+                // axis the table does not have ignores its own.
+                const quint32 row = SCRIPT_TABLE_INDEX(instr.imm);
+                const QString name = tableNames.value(quint16(row));
+                line.mnemonic = QStringLiteral("TABLE");
+                line.operands = QStringLiteral("%1 = table %2%3 at (%4, %5, %6)")
+                                    .arg(reg(instr.dst))
+                                    .arg(row + 1)
+                                    .arg(name.isEmpty() ? QString()
+                                                        : QStringLiteral(" (%1)").arg(name))
+                                    .arg(reg(instr.a), reg(instr.b),
+                                         reg(quint8(SCRIPT_TABLE_Z(instr.imm))));
+                break;
+            }
             default:
                 // Unreachable: script_verify() returns ERR_OPCODE for anything
                 // not handled above, and this function returned early on that.
@@ -208,6 +345,13 @@ QString scriptListingSummary(const ScriptListing &listing)
                        .arg(listing.stateCount)
                        .arg(listing.codeBytes)
                        .arg(listing.imageBytes);
+    if (!listing.links.isEmpty()) {
+        // Version 2: what the L-numbers in the operands are.
+        text += QCoreApplication::translate("ct::ScriptDisassembler",
+                                            " Frame links (bytecode version %1): %2.")
+                    .arg(listing.version)
+                    .arg(listing.links.join(QStringLiteral("; ")));
+    }
     if (listing.hasTickEntry) {
         text += QCoreApplication::translate("ct::ScriptDisassembler",
                                             " on_tick starts at instruction %1.")

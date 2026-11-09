@@ -56,6 +56,8 @@ condition has held, put the duration on a
 that.</td></tr>
 </table>
 
+> **Note:** **On a CAN Triple (1.x), and a CAN Triple 2.0 before firmware 2.0.3,** a timer reads its message triggers on the 10 ms pass alone, after each received frame's own evaluation has already used the event. There a **Message Received** trigger never fires, and a **Message Transmitted** one fires only when no configured message is received between the transmission and the next pass; [validation](validation-report.md) warns about both. On those units, trigger the timer from a Momentary [User Condition](conditions.md) whose Set is the message's **was received** (or **was transmitted**) comparison: a **Channel Value** trigger on the condition's output, **≠ 0**. A CAN Triple 2.0 from firmware 2.0.3 runs a timer with a message trigger on the frame itself (see [Order &amp; Timing of Operations](engine.md)).
+
 ## Settings tab
 
 <table>

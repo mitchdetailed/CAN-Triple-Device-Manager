@@ -2,6 +2,11 @@
 
 #include "device_mapper.h" // DeviceTables
 
+// The VM's own pool arithmetic (script_vm.h), declared here rather than by its
+// header so this file stays free of the firmware's include paths: test_plan_v2
+// links it from the 2.0 line's VM, everything else from the device-core library.
+extern "C" uint32_t script_frame_pool_bytes(const void *base, uint32_t avail);
+
 namespace ct {
 
 qint64 planReferences(const DeviceTables &tables)
@@ -15,6 +20,11 @@ qint64 planReferences(const DeviceTables &tables)
         n += ref(t.x_signal_idx) + ref(t.dest_signal_idx);
     for (const Table8x8Def &t : tables.tables8x8Def)
         n += ref(t.x_signal_idx) + ref(t.y_signal_idx) + ref(t.dest_signal_idx);
+    // A lookup table of any shape: its X input, its Y and Z inputs where it has
+    // those axes, and its output (the engine's depSweep).
+    for (const TableDef &t : tables.tableDefs)
+        n += ref(t.x_signal_idx) + ((t.flags & TABLEFLAG_Y_AXIS) ? ref(t.y_signal_idx) : 0)
+             + ((t.flags & TABLEFLAG_Z_AXIS) ? ref(t.z_signal_idx) : 0) + ref(t.dest_signal_idx);
     for (const MathConfig &m : tables.math) {
         if (m.input_a_type == 1)
             n += ref(m.input_a_idx);
@@ -83,12 +93,23 @@ int retainedValuesOf(const DeviceTables &tables)
 qint64 planUdsBytes(const DeviceTables &tables)
 {
     qint64 need[3] = {0, 0, 0};
+    qint64 diag[3] = {0, 0, 0}; // the responder's part of each, after the tester's
     for (const UdsConfig &c : tables.uds) {
         if (!(c.flags & UDSFLAG_ACTIVE) || c.request_msg >= tables.messages.size())
             continue;
         const int bus = tables.messages[c.request_msg].src_bus;
         if (bus < 1 || bus > 3)
             continue;
+        if (c.flags & UDSFLAG_RESPONDER) {
+            // Only an answer longer than a frame waits there: its fixed bytes
+            // and its message's frame, on 4 bytes.
+            const int rlen = qMin(int(c.request_len), UDS_REQUEST_MAX);
+            qint64 answer = qMin(int(c.reserved), UDS_REQUEST_MAX - rlen);
+            if (c.response_msg < tables.messages.size())
+                answer += qMin(int(tables.messages[c.response_msg].dlc), 64);
+            diag[bus - 1] = qMax(diag[bus - 1], answer > 7 ? (answer + 3) / 4 * 4 : 0);
+            continue;
+        }
         qint64 want = qMin(int(c.request_len), UDS_REQUEST_MAX);
         if (c.response_msg != SIG_MSG_NONE && !(c.flags & UDSFLAG_NO_RESPONSE)
             && c.response_max > want)
@@ -96,7 +117,20 @@ qint64 planUdsBytes(const DeviceTables &tables)
         want = (qMin<qint64>(want, UDS_RESPONSE_MAX) + 3) / 4 * 4;
         need[bus - 1] = qMax(need[bus - 1], want);
     }
-    return need[0] + need[1] + need[2];
+    return need[0] + need[1] + need[2] + diag[0] + diag[1] + diag[2];
+}
+
+qint64 planScriptFrameBytes(const DeviceTables &tables)
+{
+    if (tables.scriptChunks.isEmpty())
+        return 0;
+    const auto bytes = quint32(tables.scriptChunks.size() * qsizetype(sizeof(ScriptChunk)));
+    return (qint64(script_frame_pool_bytes(tables.scriptChunks.constData(), bytes)) + 3) / 4 * 4;
+}
+
+qint64 planBufferBytes(const DeviceTables &tables)
+{
+    return planUdsBytes(tables) + planScriptFrameBytes(tables);
 }
 
 int valueNamesFor(const DeviceTables &tables, const DeviceCapacity &device)
@@ -139,6 +173,10 @@ QVector<int> tableCountsOf(const DeviceTables &tables)
     counts[int(DeviceTable::Script)] = int(tables.scriptChunks.size());
     counts[int(DeviceTable::Crc8)] = int(tables.crc8.size());
     counts[int(DeviceTable::Uds)] = int(tables.uds.size());
+    counts[int(DeviceTable::TableDefs)] = int(tables.tableDefs.size());
+    counts[int(DeviceTable::TableData)] = int(tables.tableData.size());
+    counts[int(DeviceTable::MsgOptions)] = int(tables.msgOptions.size());
+    counts[int(DeviceTable::Pid)] = int(tables.pid.size());
     return counts;
 }
 
@@ -158,7 +196,7 @@ MemoryUse memoryUseOf(const DeviceTables &tables)
     use.flashTotal = target.plan.flashBytes;
     use.ramUsed =
         cost.costed ? target.arenaWithReferences(cost.arenaBytes, planReferences(tables),
-                                                 planUdsBytes(tables))
+                                                 planBufferBytes(tables))
                     : 0;
     use.ramTotal = target.plan.arenaBytes;
     use.namesUsed = cost.labelBytes;

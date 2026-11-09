@@ -97,7 +97,11 @@ DbcFile parseDbc(const QString &text, QStringList *warnings)
             continue;
         }
 
-        if (trimmed.startsWith(QStringLiteral("SG_"))) {
+        // "SG_" and a space: SG_MUL_VAL_ (in the NS_ list of every file a
+        // Vector tool writes, and as extended multiplexing's own lines) is not
+        // a signal, and reading it as one warned about every such file.
+        if (trimmed.startsWith(QStringLiteral("SG_")) && trimmed.size() > 3
+            && trimmed.at(3).isSpace()) {
             const auto sg = sgRe.match(line);
             if (!sg.hasMatch()) {
                 if (warnings)

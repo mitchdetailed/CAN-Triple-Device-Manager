@@ -34,9 +34,19 @@ struct DeviceCapacity;
 // over all of them.
 qint64 planReferences(const DeviceTables &tables);
 // The UDS requests' buffers (wire_structs.h, UDS REQUESTS): for each bus the
-// largest request or kept response of its records, on 4 bytes, summed; the
-// unit's own arithmetic (engine_core.c, udsBufferNeed). 0 without any.
+// largest request or kept response of its records, on 4 bytes, and after it
+// the longest diagnostic answer of more than a frame its responder records give
+// (UDSFLAG_RESPONDER), on 4 bytes, summed; the unit's own arithmetic
+// (engine_core.c, udsBufferNeed). 0 without any.
 qint64 planUdsBytes(const DeviceTables &tables);
+// The device script's frame buffers (bytecode version 2; script_vm.h, FRAMES):
+// what a CAN Triple 2.0 carves for the script the tables carry (mapWithScript
+// attaches it), on 4 bytes, by the VM's own arithmetic
+// (script_frame_pool_bytes). 0 without a script, or for one that links nothing.
+qint64 planScriptFrameBytes(const DeviceTables &tables);
+// Both, which the unit's SAVE counts beside the references (engine_staged_fits):
+// what arenaWithReferences and countsExceeding take as their `udsBytes`.
+qint64 planBufferBytes(const DeviceTables &tables);
 
 // The values these records have a unit keep across power cycles (its FRAM,
 // phase 4 step 3a), counted as the CAN Triple 2.0 walks them

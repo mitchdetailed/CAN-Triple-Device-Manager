@@ -143,6 +143,24 @@ constexpr uint8_t CMD_READ_CRC8_CFG      = 0x42;
 // others: a range write and a range read.
 constexpr uint8_t CMD_WRITE_UDS_CFG      = 0x61;
 constexpr uint8_t CMD_READ_UDS_CFG       = 0x62;
+// 2.0 line, store v25: LOOKUP TABLES of any shape (TableDef, TableChunk), two
+// tables like the others, each a range write and a range read.
+constexpr uint8_t CMD_WRITE_TABLE_DEF    = 0x65;
+constexpr uint8_t CMD_READ_TABLE_DEF     = 0x66;
+constexpr uint8_t CMD_WRITE_TABLE_DATA   = 0x67;
+constexpr uint8_t CMD_READ_TABLE_DATA    = 0x68;
+// 2.0 line, store v26 (firmware 2.1.0): MESSAGE OPTIONS (MessageOptionConfig),
+// what a message does beyond its record — how it is sent, its alive counter, a
+// received identifier's mask — a table like the others.
+constexpr uint8_t CMD_WRITE_MSG_OPTIONS  = 0x69;
+constexpr uint8_t CMD_READ_MSG_OPTIONS   = 0x6A;
+// Firmware 2.1.0: THE EVENT LOG (EventLogHeader, EventRecord below).
+constexpr uint8_t CMD_READ_EVENT_LOG     = 0x6B;
+constexpr uint8_t CMD_CLEAR_EVENT_LOG    = 0x6C;
+// Firmware 2.1.0, store v26: PID CONTROLLERS (PidConfig below), a table like
+// the others: a range write and a range read.
+constexpr uint8_t CMD_WRITE_PID_CFG      = 0x6D;
+constexpr uint8_t CMD_READ_PID_CFG       = 0x6E;
 
 // The firmware licence: who this FIRMWARE is licensed to, and the key that
 // proves it. Replaces the compiled-in fleet identity, which could only be
@@ -235,6 +253,7 @@ constexpr uint8_t HW_FAMILY_CAN_TRIPLE_2 = 2; // CAN Triple 2.0
 constexpr uint8_t HW_REV_SOURCE_NONE = 0;     // not known: a 1.x board records none
 constexpr uint8_t HW_REV_SOURCE_OTP = 1;      // the OTP board descriptor
 constexpr uint8_t HW_REV_SOURCE_DEFAULT = 2;  // the family's first revision, assumed
+constexpr uint8_t HW_REV_SOURCE_RECORD = 3;   // the OTP record's HW Version (2.0 from 2.1.0)
 // Hardware the unit has AND its firmware drives. A bit a firmware does not know
 // stays clear, so gating on a bit needs no firmware-version check beside it.
 constexpr uint32_t HW_FEAT_TERMINATION = 0x00000001;  // termination switched in software
@@ -692,6 +711,15 @@ enum class DeviceTable : uint8_t {
     Script = 13,
     Crc8 = 14,
     Uds = 15, // 2.0 line, store v23: UDS requests (UdsConfig)
+    // 2.0 line, store v25: lookup tables of any shape — their Defs, and the
+    // 32-byte chunks their numbers are kept in (TableDef, TableChunk).
+    TableDefs = 16,
+    TableData = 17,
+    // 2.0 line, store v26 (firmware 2.1.0): what a message does beyond its
+    // record (MessageOptionConfig), one record per message that does more.
+    MsgOptions = 18,
+    // And the PID controllers (PidConfig), in the same store version.
+    Pid = 19,
 };
 // FLASH_NUM_TABLES on the device. A newer firmware may report MORE entries
 // than this (an appended table); a host indexes by DeviceTable and ignores the
@@ -699,9 +727,10 @@ enum class DeviceTable : uint8_t {
 // what a reply may carry. The CAN Triple 1.x line, frozen at firmware 1.0.15,
 // has the first fifteen (through the CRC8 rules), and is what a unit that
 // cannot report is assumed to be (DeviceCapacity::builtIn()); the sixteenth,
-// the UDS requests, is the 2.0's from store v23 and only ever comes from a
-// report.
-constexpr int DEVICE_TABLE_COUNT = 16;
+// the UDS requests, is the 2.0's from store v23, the lookup tables' two its
+// from store v25 and the message options and the PID controllers its from
+// store v26, and they only ever come from a report.
+constexpr int DEVICE_TABLE_COUNT = 20;
 constexpr int DEVICE_TABLE_COUNT_1X = int(DeviceTable::Crc8) + 1;
 
 constexpr uint8_t START_MARKER = 0x55;
@@ -772,6 +801,19 @@ constexpr uint8_t MSGTX_UDS_REQUEST = 0x08;
 // (UdsConfig::response_msg). Its frames are the transport's, and its channels
 // decode the reassembled response rather than any one frame.
 constexpr uint8_t MSGRX_UDS_RESPONSE = 0x10;
+// 2.0 line, firmware 2.0.12 (DeviceCapacity::scriptFrames): a transmit message
+// the device script sends (send() in Lua; script_vm.h, TXSEND) and nothing
+// else does. It never comes due on its own, so its period and trigger are not
+// read. A firmware before it would send the message on its period, so the
+// mapper sets it only for a target that runs scripts of version 2.
+constexpr uint8_t MSGTX_SCRIPT_ONLY = 0x20;
+// 2.0 line, firmware 2.1.0 (DeviceCapacity::diagResponder; the unit's protocol.h,
+// "DIAGNOSTIC RESPONDER"). On a RECEIVE message: a diagnostic request address
+// the unit answers on, as an ECU (0x7E0, or the functional 0x7DF); its frames
+// are the responder's, and no channel decodes them. On a TRANSMIT message: a
+// responder record's answer, never due on its own.
+constexpr uint8_t MSGRX_DIAG_REQUEST = 0x40;
+constexpr uint8_t MSGTX_DIAG_RESPONSE = 0x40;
 // 2.3.0: bits 6-7 are ONE ORDERED PROTECTION LEVEL, not two independent flags.
 // level = (flags & MSGPROT_MASK) >> 6, and that number IS CommsProtection:
 //
@@ -833,7 +875,10 @@ constexpr uint8_t RELAYFLAG_ACTIVE   = 0x04;
 // interpolation; clear = discrete-centered (nearest site, midpoint transitions).
 constexpr uint8_t TABLEFLAG_ACTIVE   = 0x01;
 constexpr uint8_t TABLEFLAG_X_INTERP = 0x02;
-constexpr uint8_t TABLEFLAG_Y_INTERP = 0x04; // two-axis (8x8) only
+constexpr uint8_t TABLEFLAG_Y_INTERP = 0x04; // a Y axis: an 8x8, a TableDef with Y_AXIS
+constexpr uint8_t TABLEFLAG_Y_AXIS   = 0x08; // TableDef (store v25): a Y axis, a second input
+constexpr uint8_t TABLEFLAG_Z_AXIS   = 0x10; // TableDef: a Z axis too, a third (needs Y_AXIS)
+constexpr uint8_t TABLEFLAG_Z_INTERP = 0x20; // TableDef: the Z axis interpolates
 
 // Counter flags / mode (v3)
 constexpr uint8_t COUNTERFLAG_ROLL     = 0x01;
@@ -918,7 +963,37 @@ enum MathOp : uint8_t {
     MATH_OP_LERP   = 28, // a + (b - a) * c
     MATH_OP_SELECT = 29, // (a > 0) ? b : c
     MATH_OP_WRAP   = 30, // clampRoll(a, b, c) — the engine's NaN-safe wrap helper
+    // A CAN Triple 2.0 from 2.0.12 (CapacityExtension.math_op_count): the
+    // exponential moving average of a, b its time constant in seconds — each
+    // pass moves the output toward a by 1 - e^(-dt/b) of the gap; b <= 0 is no
+    // averaging. The one op with a memory (its output), so a maths row only:
+    // not a script instruction, and never sent to a unit that does not run it.
+    MATH_OP_EMA    = 31,
+    // A CAN Triple 2.0 from 2.1.0 (CapacityExtension.math_op_count 37): the
+    // ops with a memory beside EMA, maths rows only like it.
+    //   RATE     how fast a changes, per second; b > 0 smooths it as EMA does,
+    //            b its time constant in seconds (the first reading gives 0).
+    //   SLEW     follows a at no more than b a second.
+    //   HOLD     a while b > 0; while b <= 0, what it was when b fell.
+    //   MAXHOLD  the highest a since b was last > 0 (while b > 0: a).
+    //   MINHOLD  the lowest, the same way.
+    MATH_OP_RATE    = 32,
+    MATH_OP_SLEW    = 33,
+    MATH_OP_HOLD    = 34,
+    MATH_OP_MAXHOLD = 35,
+    MATH_OP_MINHOLD = 36,
 };
+// The ops a unit that does not say runs, 0 .. MATH_OP_WRAP; the ops a CAN
+// Triple 2.0 on 2.0.12 runs, through EMA; and every op this program knows.
+constexpr int MATH_OP_COUNT_BEFORE_EMA = MATH_OP_WRAP + 1;
+constexpr int MATH_OP_COUNT_BEFORE_MEMORY = MATH_OP_EMA + 1;
+constexpr int MATH_OP_COUNT = MATH_OP_MINHOLD + 1;
+// The ops whose output remembers: a maths row's alone, never a script
+// instruction (EMA and the five after it).
+constexpr bool mathOpHasMemory(int op)
+{
+    return op == MATH_OP_EMA || (op >= MATH_OP_RATE && op <= MATH_OP_MINHOLD);
+}
 
 // The NAME of each math op, and the ONE table that maps names to values and
 // back. It sits here beside the enum, and beside mathOpArity() below, because
@@ -928,7 +1003,9 @@ enum MathOp : uint8_t {
 // straight to the same evaluator (script_vm.h, OPCODES), so naming an
 // instruction and naming a math row are the same question. A second table would
 // drift the moment an op was added, and the drift would surface as a
-// disassembly listing confidently naming the wrong operation.
+// disassembly listing confidently naming the wrong operation. EMA, past 0x1E,
+// is a maths row's alone: opcode 0x1F is another instruction, which the
+// disassembler names itself.
 struct MathOpEntry {
     const char *name;
     int value;
@@ -953,9 +1030,12 @@ constexpr MathOpEntry kMathOps[] = {
     { "EQ", MATH_OP_EQ },         { "NE", MATH_OP_NE },
     { "MULADD", MATH_OP_MULADD }, { "CLAMP", MATH_OP_CLAMP },
     { "LERP", MATH_OP_LERP },     { "SELECT", MATH_OP_SELECT },
-    { "WRAP", MATH_OP_WRAP },
+    { "WRAP", MATH_OP_WRAP },     { "EMA", MATH_OP_EMA },
+    { "RATE", MATH_OP_RATE },     { "SLEW", MATH_OP_SLEW },
+    { "HOLD", MATH_OP_HOLD },     { "MAXHOLD", MATH_OP_MAXHOLD },
+    { "MINHOLD", MATH_OP_MINHOLD },
 };
-static_assert(sizeof(kMathOps) / sizeof(kMathOps[0]) == MATH_OP_WRAP + 1,
+static_assert(sizeof(kMathOps) / sizeof(kMathOps[0]) == MATH_OP_COUNT,
               "kMathOps must list every math op - a new opcode was added without "
               "a name");
 
@@ -1342,6 +1422,17 @@ constexpr int UDS_RESPONSE_MAX = 4095;
 constexpr uint8_t UDSFLAG_ACTIVE = 0x01;
 constexpr uint8_t UDSFLAG_PAD = 0x02; // frames padded to 8 bytes with pad_byte
 constexpr uint8_t UDSFLAG_NO_RESPONSE = 0x04; // nothing awaited: the request ends when it is out
+// DIAGNOSTIC RESPONDER (firmware 2.1.0, DeviceCapacity::diagResponder; the
+// unit's protocol.h, "DIAGNOSTIC RESPONDER"): the unit answers rather than asks.
+// request_msg is the request's PHYSICAL address, a receive message flagged
+// MSGRX_DIAG_REQUEST, and functional_msg its FUNCTIONAL one, or SIG_MSG_NONE;
+// response_msg the answer, a transmit message flagged MSGTX_DIAG_RESPONSE whose
+// channels are composed after the answer's fixed bytes. `request` holds the
+// request_len bytes a request must be (1..7, a single frame), then `reserved`
+// fixed bytes; status_signal_idx is counted up by each answer. The bus's
+// buffer holds the longest answer of more than 7 bytes (planUdsBytes).
+constexpr uint8_t UDSFLAG_RESPONDER = 0x08;
+constexpr int DIAG_REQUEST_MAX = 7; // a single frame's
 constexpr int UDS_RESULT_TIMEOUT = 256;
 constexpr int UDS_RESULT_TRANSPORT = 257;
 struct UdsConfig {
@@ -1349,29 +1440,165 @@ struct UdsConfig {
     uint16_t response_msg;
     uint16_t status_signal_idx;
     uint16_t timeout_ms;
-    uint16_t pending_ms;
+    union {
+        uint16_t pending_ms;
+        uint16_t functional_msg; // a responder's (UDSFLAG_RESPONDER)
+    };
     uint16_t response_max;
     uint8_t flags;
     uint8_t pad_byte;
     uint8_t block_size;
     uint8_t st_min;
     uint8_t request_len;
-    uint8_t reserved;
+    uint8_t reserved; // a responder's: the answer's fixed bytes, after the request's
     uint8_t request[UDS_REQUEST_MAX];
 };
 
+// MESSAGE OPTIONS (the 2.0 line's protocol.h, "MESSAGE OPTIONS"; store v26,
+// firmware 2.1.0): what a message does beyond its record, one record per
+// message that does more, in msg_idx order (DeviceTable::MsgOptions).
+//
+//   transmit   tx_mode: TXMODE_ON_CHANGE (a frame when what it carries changes,
+//              gap_ms apart at the least, and on its period as a heartbeat; 0
+//              none), TXMODE_ON_EVENT (on the rising edge of User Condition
+//              `source`: `repeats` frames gap_ms apart) or TXMODE_ON_RECEIPT
+//              (composed over each frame RECEIVE message `source` brings, at
+//              once, its channels packed over the received bytes; gap_ms the
+//              least time between; MSGOPT_KEEP_LENGTH the received frame's
+//              length). MSGOPT_COUNTER: an ALIVE COUNTER of counter_bits at
+//              counter_start (MSGOPT_COUNTER_MOTOROLA for a big-endian one),
+//              counter_min..counter_max (max < min: the field's whole range) by
+//              counter_step a frame, packed before the checksum; the value sent
+//              is told to dest_signal_idx.
+//   receive    MSGOPT_ID_MASK: frames whose identifier matches the message's
+//              under id_mask, where no receive message has it exactly; the
+//              free bits, gathered low to high, told to dest_signal_idx.
+constexpr uint8_t MSGOPT_ACTIVE           = 0x01;
+constexpr uint8_t MSGOPT_COUNTER          = 0x02;
+constexpr uint8_t MSGOPT_COUNTER_MOTOROLA = 0x04;
+constexpr uint8_t MSGOPT_ID_MASK          = 0x08;
+constexpr uint8_t MSGOPT_KEEP_LENGTH      = 0x10;
+constexpr uint8_t TXMODE_NONE       = 0; // cyclic or triggered, as the record says
+constexpr uint8_t TXMODE_ON_CHANGE  = 1;
+constexpr uint8_t TXMODE_ON_EVENT   = 2;
+constexpr uint8_t TXMODE_ON_RECEIPT = 3;
+constexpr int MSGOPT_COUNTER_BITS_MAX = 16;
+struct MessageOptionConfig {
+    uint16_t msg_idx;
+    uint8_t flags;           // MSGOPT_*
+    uint8_t tx_mode;         // TXMODE_*
+    uint16_t source;         // ON_EVENT: a condition; ON_RECEIPT: a receive message
+    uint16_t gap_ms;
+    uint8_t repeats;         // ON_EVENT: frames an event (0 as 1)
+    uint8_t counter_bits;    // 1..16 (0 as 8)
+    uint16_t counter_start;  // its LSB, byte * 8 + bit
+    uint16_t counter_min;
+    uint16_t counter_max;
+    uint8_t counter_step;    // 0 as 1
+    uint8_t reserved;        // 0
+    uint16_t dest_signal_idx; // the counter's value, or the matched identifier's free bits
+    uint32_t id_mask;
+};
+
+// PID CONTROLLERS (the 2.0 line's protocol.h, "PID CONTROLLERS"; store v26,
+// firmware 2.1.0; DeviceTable::Pid): a closed loop the unit runs in its
+// calculation pass after the maths rows, on every 10 ms pass and never on a
+// received frame's, driving `dest_signal_idx` so that `measure_idx` follows a
+// setpoint. Never budgeted and never stopped, as a script can be.
+//
+//   e = setpoint - measurement, 0 within +/- deadband
+//   output = feed-forward + Kp e + I + Kd d, held to [out_min, out_max]
+//   I     += Ki e dt, held to [i_min, i_max]; it takes the output as far as a
+//            limit and no further
+//   d      = -d(measurement)/dt, or de/dt with PIDFLAG_D_ON_ERROR, smoothed as
+//            an exponential moving average of time constant d_filter_s
+//
+// A channel index of SIG_MSG_NONE takes the constant beside it (setpoint, the
+// gains) or means none (no feed-forward, always enabled, never reset, tracking
+// the feed-forward). Disabled (enable not > 0), the output is the track channel
+// held to the limits and the integral is worked back from it, so enabling again
+// does not jump. Limits whose max <= min do not limit.
+constexpr uint8_t PIDFLAG_ACTIVE     = 0x01;
+constexpr uint8_t PIDFLAG_D_ON_ERROR = 0x02;
+struct PidConfig {
+    uint16_t measure_idx;     // the measured channel
+    uint16_t dest_signal_idx; // the output channel
+    uint16_t setpoint_idx;    // SIG_MSG_NONE: `setpoint`
+    uint16_t kp_idx;          // the gains' channels; SIG_MSG_NONE: the constant
+    uint16_t ki_idx;
+    uint16_t kd_idx;
+    uint16_t ff_idx;          // the feed-forward; SIG_MSG_NONE: none
+    uint16_t enable_idx;      // runs while > 0; SIG_MSG_NONE: always
+    uint16_t track_idx;       // the output while disabled; SIG_MSG_NONE: the feed-forward
+    uint16_t reset_idx;       // the integral is 0 while > 0; SIG_MSG_NONE: never
+    float setpoint;
+    float kp;
+    float ki;                 // per second
+    float kd;                 // seconds
+    float out_min;
+    float out_max;
+    float i_min;
+    float i_max;
+    float d_filter_s;         // <= 0: none
+    float deadband;           // <= 0: none
+    uint8_t flags;            // PIDFLAG_*
+    uint8_t reserved[3];      // 0
+};
+
+// THE CHECKSUM RULE (a CAN Triple 2.0 from store v26, firmware 2.1.0;
+// CAPACITY_CRC8_ALGORITHMS): the record grew six bytes into a rule for the
+// checksums vehicles use beside the CRC-8 — a CRC of 8 or 16 bits, a SUM or an
+// XOR, 4..16 bits wide, at any start bit in either byte order, of bytes or
+// nibbles, negated, with the frame's length and a Data ID among its elements.
+// The 2.0's protocol.h, "THE CHECKSUM RULE", has the whole of it.
+constexpr uint8_t CHKALGO_CRC = 0;
+constexpr uint8_t CHKALGO_SUM = 1;
+constexpr uint8_t CHKALGO_XOR = 2;
+constexpr uint8_t chkAlgo(uint8_t algoWidth) { return uint8_t(algoWidth >> 6); }
+constexpr uint8_t chkWidth(uint8_t algoWidth)
+{
+    return uint8_t((algoWidth & 0x1Fu) == 0u ? 8u : (algoWidth & 0x1Fu));
+}
+constexpr uint8_t chkAlgoWidth(uint8_t algo, uint8_t width)
+{
+    return uint8_t((algo << 6) | (width & 0x1Fu));
+}
+constexpr uint8_t CHKFLAG_NEGATE   = 0x10; // the result negated (two's complement)
+constexpr uint8_t CHKFLAG_MOTOROLA = 0x20; // a big-endian field, start_bit its LSB
+constexpr uint8_t CHKFLAG_NIBBLES  = 0x40; // a SUM or an XOR of nibbles
+constexpr uint8_t CHKFLAG_DATAID   = 0x80; // the rule has a Data ID list (its last record)
+constexpr uint8_t CRC8_ELEM_LENGTH = 4;    // feeds the frame's length in bytes
+constexpr uint8_t CRC8_ELEM_DATAID = 5;    // feeds the Data ID the frame's counter picks
+constexpr uint8_t CRC8_DATAID_HIGH = 0x40; // CRC8_ELEM_DATAID's value: the high nibble
+constexpr uint8_t CRC8_DATAID_BYTE_MASK = 0x3F;
+constexpr int CRC8_DATAID_COUNT = 16;
+
+// The Manager's record is a SUPERSET no unit takes whole: the CAN Triple's
+// record is its first CRC8_1X_RECORD_BYTES, and the 2.0's three runs of it
+// (V2_CRC8_*): the fields and 8 element types, 8 element values, and from
+// store v26 the six bytes after the 1.x record's forty.
 struct Crc8Config {
     uint16_t msg_idx;          // the message table entry this rule stamps
     uint16_t dest_signal_idx;  // slot the CRC publishes to (SIG_MSG_NONE = none)
-    uint8_t byte_location;     // frame byte receiving the CRC, 0..7 (0..63 on the 2.0)
-    uint8_t polynomial;
-    uint8_t init_value;
-    uint8_t final_xor;
-    uint8_t flags;             // CRC8FLAG_*
+    uint8_t byte_location;     // frame byte receiving the CRC, 0..7 (0..63 on the 2.0;
+                               // from store v26 start_bit's byte)
+    uint8_t polynomial;        // a 16-bit CRC's low byte
+    uint8_t init_value;        // the seed's low byte
+    uint8_t final_xor;         // the final XOR's low byte
+    uint8_t flags;             // CRC8FLAG_*, and from store v26 CHKFLAG_*
     uint8_t element_count;     // 1..CRC8_MAX_ELEMENTS
     uint8_t elem_type[CRC8_MAX_ELEMENTS];
     uint8_t elem_value[CRC8_MAX_ELEMENTS];
+    // Store v26 (CAPACITY_CRC8_ALGORITHMS): zero is the CRC-8 every rule before
+    // it was, at byte_location.
+    uint8_t algo_width;        // chkAlgoWidth(CHKALGO_*, bits); 0: an 8-bit CRC
+    uint8_t poly_hi;           // a 16-bit CRC's generator, high byte
+    uint8_t init_hi;           // the seed's high byte
+    uint8_t xor_hi;            // the final XOR's high byte
+    uint16_t start_bit;        // the checksum's LSB, byte * 8 + bit, 0..511
 };
+constexpr int CRC8_1X_RECORD_BYTES = 40; // the CAN Triple's record: the struct to start_bit's
+                                         // fields
 
 struct DeviceStatus {
     uint32_t uptime_ms;
@@ -1390,7 +1617,15 @@ struct ControlCanPayload {
     uint32_t baud_rate;
     uint32_t data_baud_rate; // > baud_rate enables CAN FD with BRS
     uint8_t termination;     // v9: 1 = enable the bus termination resistor
+    // VEHICLE SLEEP (a CAN Triple 2.0 from firmware 2.1.0; CAPACITY_CAN_BUS_SLEEP):
+    // the bus is watched, and quiet once it has received nothing for this long;
+    // the unit sleeps — sends none of its own traffic — while every watched bus
+    // is quiet. 0: not watched. Sent only to a unit that takes it: every other
+    // unit's CONTROL_CAN and READ_CAN_SETUP carry the first
+    // CONTROL_CAN_V1_BYTES, and a 13-byte write would be refused.
+    uint16_t idle_ms;
 };
+constexpr int CONTROL_CAN_V1_BYTES = 11;
 
 // kbps <-> Hz for the bus rates, in ONE place because 83 is the label that
 // lies: "83.3k" is GMLAN's 83,333 bit/s (1 Mbit / 12), and the kbps*1000 the
@@ -1589,11 +1824,20 @@ constexpr int DEVCH_SUPPLY          = DEVCH_TX_DROPPED_BASE + DEVCH_BUS_COUNT; /
 constexpr int DEVCH_SUPPLY_MIN      = DEVCH_SUPPLY + 1;                        // 45
 constexpr int DEVCH_SUPPLY_MAX      = DEVCH_SUPPLY + 2;                        // 46
 constexpr int DEVCH_USB_SUPPLY      = DEVCH_SUPPLY + 3;                        // 47
-constexpr int DEVCH_EXT_END         = DEVCH_SUPPLY + 4;                        // 48
-constexpr int DEVCH_EXT_COUNT       = DEVCH_EXT_END - DEVCH_EXT_BASE;         // 7
+// VEHICLE SLEEP (a CAN Triple 2.0 from firmware 2.1.0): 1 while the unit is
+// asleep (ControlCanPayload.idle_ms), and how long each bus has been quiet, in
+// seconds, 0.01 s apart (it counts from boot on a bus never heard).
+constexpr int DEVCH_ASLEEP          = DEVCH_SUPPLY + 4;                        // 48
+constexpr int DEVCH_BUS_IDLE_BASE   = DEVCH_ASLEEP + 1;                        // 49..51
+// DEVICE SCRIPT RUNNING (the same firmware): 1 while a device script is loaded,
+// verified and has not faulted, 0 with none or once a fault has suspended it,
+// so a User Condition can put the outputs it drives to safe values.
+constexpr int DEVCH_SCRIPT_RUNNING  = DEVCH_BUS_IDLE_BASE + DEVCH_BUS_COUNT;   // 52
+constexpr int DEVCH_EXT_END         = DEVCH_SCRIPT_RUNNING + 1;                // 53
+constexpr int DEVCH_EXT_COUNT       = DEVCH_EXT_END - DEVCH_EXT_BASE;         // 12
 // Every device channel id this build knows, both lists: what a Send allocates
 // a slot for, one each.
-constexpr int DEVCH_TOTAL           = DEVCH_EXT_END;                          // 48
+constexpr int DEVCH_TOTAL           = DEVCH_EXT_END;                          // 53
 constexpr int devChBus(int bus0, int field)
 {
     return DEVCH_BUS_BASE + bus0 * DEVCH_PER_BUS + field;
@@ -1770,6 +2014,107 @@ struct Table8x8GridRow {
     float v[TABLE_8X8_SITES];
 };
 
+// LOOKUP TABLES of any shape (2.0 line, store v25), of one, two or three inputs,
+// its axes. A 1-axis table maps an X input through x_count sites to as many
+// values; a 2-axis one (TABLEFLAG_Y_AXIS) maps X and Y through a grid of
+// x_count x y_count values; a 3-axis one (and TABLEFLAG_Z_AXIS) maps X, Y and Z
+// through z_count such grids, one at each Z site, over the same X and Y sites.
+// Each axis interpolates or holds the nearest site, exactly as the 2x16's and
+// 8x8's do, and clamps at its ends.
+//
+// Every number is kept in the type it needs (TABLE_TYPE_*), with its own
+// decimal places: a stored integer is the value times 10^dps, a float the value
+// itself. The numbers are in TableChunk records, a table's CONSECUTIVE from
+// first_chunk, read by the unit as one block: the X sites, then the Y sites,
+// then the Z sites, then the values grid by grid and row by row
+// (values[(zi * y_count + yi) * x_count + xi]), each part from a multiple of
+// its element's size — tableLayout() below, the device's own arithmetic, from
+// which chunk_count is sized. The same torn-upload rule as the
+// 8x8's: the chunks are written before the Defs, only a Def carries
+// TABLEFLAG_ACTIVE, and a table is evaluated only when its chunks are all there
+// and hold what tableLayout() says it needs.
+constexpr int TABLE_MAX_SITES = 64;   // per axis
+constexpr int TABLE_CHUNK_BYTES = 32;
+constexpr int TABLE_MAX_DPS = 9;      // decimal places an integer number may have
+constexpr uint16_t TABLE_NO_INPUT = 0xFFFF; // the input of an axis a table does not have
+constexpr uint8_t TABLE_TYPE_U8 = 0;
+constexpr uint8_t TABLE_TYPE_S8 = 1;
+constexpr uint8_t TABLE_TYPE_U16 = 2;
+constexpr uint8_t TABLE_TYPE_S16 = 3;
+constexpr uint8_t TABLE_TYPE_U32 = 4;
+constexpr uint8_t TABLE_TYPE_S32 = 5;
+constexpr uint8_t TABLE_TYPE_F32 = 6;
+constexpr uint8_t TABLE_TYPE_COUNT = 7;
+
+struct TableDef {
+    uint16_t x_signal_idx;    // X axis input channel
+    uint16_t y_signal_idx;    // Y axis input channel (Y_AXIS), else TABLE_NO_INPUT
+    uint16_t z_signal_idx;    // Z axis input channel (Z_AXIS), else TABLE_NO_INPUT
+    uint16_t dest_signal_idx; // output channel
+    uint16_t first_chunk;     // the table's first TableChunk record
+    uint16_t chunk_count;     // its TableChunk records, consecutive
+    uint8_t flags;            // TABLEFLAG_ACTIVE | X/Y/Z_INTERP | Y_AXIS | Z_AXIS
+    uint8_t x_count;          // X sites, 1..TABLE_MAX_SITES
+    uint8_t y_count;          // Y sites with a Y axis; 1 without
+    uint8_t z_count;          // Z sites with a Z axis; 1 without
+    uint8_t x_type;           // TABLE_TYPE_* of each X site
+    uint8_t y_type;           // of each Y site (Y axis)
+    uint8_t z_type;           // of each Z site (Z axis)
+    uint8_t value_type;       // of each value
+    uint8_t x_dps;            // decimal places, 0..TABLE_MAX_DPS
+    uint8_t y_dps;
+    uint8_t z_dps;
+    uint8_t value_dps;
+};
+
+struct TableChunk {
+    uint8_t bytes[TABLE_CHUNK_BYTES];
+};
+
+// The bytes one number of a TABLE_TYPE_* takes; 0 for no such type.
+inline uint32_t tableTypeBytes(uint8_t type)
+{
+    switch (type) {
+    case TABLE_TYPE_U8: case TABLE_TYPE_S8: return 1;
+    case TABLE_TYPE_U16: case TABLE_TYPE_S16: return 2;
+    case TABLE_TYPE_U32: case TABLE_TYPE_S32: case TABLE_TYPE_F32: return 4;
+    default: return 0;
+    }
+}
+
+// Where a table's parts start in its block, and the bytes it needs in all (0
+// when a count, a type or a dps is out of range, or a Z axis comes without a
+// Y): the device's tableLayout (protocol.h), which test_firmware_v2 holds this
+// one to. An axis the table does not have starts where its sites would have.
+inline uint32_t tableLayout(const TableDef &d, uint32_t *x_off, uint32_t *y_off,
+                            uint32_t *z_off, uint32_t *value_off)
+{
+    *x_off = *y_off = *z_off = *value_off = 0;
+    const bool hasY = (d.flags & TABLEFLAG_Y_AXIS) != 0;
+    const bool hasZ = (d.flags & TABLEFLAG_Z_AXIS) != 0;
+    const uint32_t nx = d.x_count, ny = hasY ? d.y_count : 1u, nz = hasZ ? d.z_count : 1u;
+    const uint32_t xb = tableTypeBytes(d.x_type), vb = tableTypeBytes(d.value_type);
+    const uint32_t yb = hasY ? tableTypeBytes(d.y_type) : 1u;
+    const uint32_t zb = hasZ ? tableTypeBytes(d.z_type) : 1u;
+    const uint32_t most = uint32_t(TABLE_MAX_SITES);
+    if ((hasZ && !hasY) || nx < 1 || nx > most || ny < 1 || ny > most || nz < 1 || nz > most
+        || !xb || !yb || !zb || !vb || d.x_dps > TABLE_MAX_DPS || d.value_dps > TABLE_MAX_DPS
+        || (hasY && d.y_dps > TABLE_MAX_DPS) || (hasZ && d.z_dps > TABLE_MAX_DPS))
+        return 0;
+    uint32_t off = nx * xb;
+    if (hasY)
+        off = (off + yb - 1) / yb * yb;
+    *y_off = off;
+    off += hasY ? ny * yb : 0u;
+    if (hasZ)
+        off = (off + zb - 1) / zb * zb;
+    *z_off = off;
+    off += hasZ ? nz * zb : 0u;
+    off = (off + vb - 1) / vb * vb;
+    *value_off = off;
+    return off + nx * ny * nz * vb;
+}
+
 // --- Firmware update -------------------------------------------------------
 // Mirrors protocol.h. See the CMD_FW_UPDATE_* block near the top of this file
 // for the sequence.
@@ -1863,6 +2208,11 @@ struct CapacityEntry {
 // firmware may lengthen it without another format. Not part of the layout
 // identity, which covers the entries alone.
 constexpr int CAPACITY_SCRIPT_OPS = 48; // opcodes 0x00..0x2F
+constexpr int CAPACITY_SCRIPT_FRAME_OPS = 16; // opcodes 0x40..0x4F (firmware 2.0.12)
+constexpr int SCRIPT_FRAME_OPCODE_FIRST = 0x40; // script_vm.h, SCRIPT_OP_FRAME_FIRST
+// The first bytecode version with TABLE, a lookup table read at a script's own
+// inputs (script_vm.h, SCRIPT_VERSION_TABLES; firmware 2.1.0).
+constexpr int SCRIPT_VERSION_WITH_TABLES = 3;
 // One slice of the 2.0 engine's RAM (its arena), as the report states it: what
 // it scales with (ARENA_MEASURE_* in the 2.0 protocol.h), the alignment it
 // starts on and the bytes an entry takes.
@@ -1872,6 +2222,7 @@ struct CapacitySlice {
     uint16_t bytes;
 };
 constexpr int CAPACITY_MAX_TABLES = 16; // CapacityExtension.ceiling[]
+constexpr int CAPACITY_MORE_TABLES = 2; // CapacityExtension.ceiling_more[] (store v25)
 constexpr int CAPACITY_MAX_STAGES = 8;  // CapacityExtension.stage_table[]
 constexpr int CAPACITY_MAX_SLICES = 40; // CapacityExtension.slice[]
 // CapacitySlice.measure: how many entries a slice has for a plan, from the plan's
@@ -1889,7 +2240,10 @@ constexpr uint8_t ARENA_MEASURE_TIMER         = 8;  // timers
 constexpr uint8_t ARENA_MEASURE_INTEGRATOR    = 9;  // integrators
 constexpr uint8_t ARENA_MEASURE_STAGE_ROW_BIT = 10; // stages x max(1, ceil(R / 32)), R the
                                                     // largest of the stage tables' capacities
-constexpr uint8_t ARENA_MEASURE_COUNT         = 11;
+constexpr uint8_t ARENA_MEASURE_MSG_OPTION    = 11; // message options (store v26)
+constexpr uint8_t ARENA_MEASURE_MATH          = 12; // maths rows (store v26)
+constexpr uint8_t ARENA_MEASURE_PID           = 13; // PID controllers (store v26)
+constexpr uint8_t ARENA_MEASURE_COUNT         = 14;
 struct CapacityExtension {
     uint16_t size;                 // bytes of this block, this field included
     uint16_t retained_values;      // retained (Preserve) values the unit keeps,
@@ -1947,7 +2301,92 @@ struct CapacityExtension {
     uint16_t tx_queue_floor;
     uint8_t  tx_queue_entry_overhead;
     uint8_t  tx_queue_reserved;
+    // The ceilings of the tables past the sixteenth (store v25: the lookup
+    // tables' Defs, then their chunks), appended because ceiling[] above was
+    // sized for sixteen and moving what follows it would misread every older
+    // report. A block that ends before this has no such tables.
+    uint16_t ceiling_more[CAPACITY_MORE_TABLES];
+    // --- appended: the maths ops (firmware 2.0.12) ---
+    // The maths ops the unit runs, 0 .. math_op_count - 1 (MathOp). A block that
+    // ends before this runs 0 .. MATH_OP_WRAP.
+    uint8_t math_op_count;
+    uint8_t math_reserved;  // 0
+    uint16_t math_reserved2; // 0
+    // --- appended: the device script's frame buffers (firmware 2.0.12) ---
+    // The newest bytecode version the unit runs (script_vm.h) and, from version
+    // 2, what a script's links may take: how many, the frames a receive buffer
+    // may hold, the bytes of them all, the frames a tick's sends may queue, and
+    // what each frame opcode 0x40.. costs. A block that ends before this runs
+    // version 1 alone, and is given no message sent by the script
+    // (MSGTX_SCRIPT_ONLY).
+    uint8_t  script_version;
+    uint8_t  script_max_links;
+    uint8_t  script_max_depth;
+    uint8_t  script_max_sends;
+    uint16_t script_frame_pool;
+    uint8_t  script_frame_op_count;
+    uint8_t  script_frames_reserved; // 0
+    uint8_t  script_frame_op_costs[CAPACITY_SCRIPT_FRAME_OPS];
+    // --- appended: store v26 (firmware 2.1.0) ---
+    // The ceiling of the nineteenth table, the message options (ceiling[] and
+    // ceiling_more[] hold the first eighteen's), and what the unit does beside
+    // its configuration's tables: CAPACITY_DEVICE_*. A block that ends before
+    // this has no nineteenth table and none of them.
+    uint16_t ceiling_options;
+    uint16_t device_features;
+    // And the twentieth's, the PID controllers (the same firmware). A block
+    // that ends before this has no twentieth table.
+    uint16_t ceiling_pid;
+    uint16_t pid_reserved; // 0
 };
+// CapacityExtension.device_features (firmware 2.1.0): the unit keeps an event
+// log in its FRAM (CMD_READ_EVENT_LOG).
+constexpr uint16_t CAPACITY_DEVICE_EVENT_LOG = 0x0001;
+
+// THE EVENT LOG (the 2.0 line's protocol.h, "THE EVENT LOG"; firmware 2.1.0):
+// what happened to the unit, kept in its FRAM, newest over oldest.
+// CMD_READ_EVENT_LOG takes u16 first, u8 count (1..EVLOG_READ_MAX) and answers
+// an EventLogHeader and up to `count` records from the first'th oldest held;
+// CMD_CLEAR_EVENT_LOG (gated as a Send is) leaves one EVLOG_CLEARED record.
+constexpr int EVLOG_READ_MAX = 32;
+constexpr uint8_t EVLOG_START = 1;           // detail: RESET_REASON_*
+constexpr uint8_t EVLOG_CLEARED = 2;         // detail: the firmware's version (evlogVersion)
+constexpr uint8_t EVLOG_FIRMWARE = 3;        // a new firmware's first start: its version
+constexpr uint8_t EVLOG_CONFIG_SAVED = 4;    // detail: the configuration's version, low 16 bits
+constexpr uint8_t EVLOG_CONFIG_REFUSED = 5;  // detail: CONFIG_STATUS_*
+constexpr uint8_t EVLOG_BUS_OFF = 6;         // bus; detail: times since its last such record
+constexpr uint8_t EVLOG_ERROR_PASSIVE = 7;   // bus; detail: TEC << 8 | REC
+constexpr uint8_t EVLOG_SUPPLY_LOW = 8;      // detail: the supply, 10 mV
+constexpr uint8_t EVLOG_SUPPLY_RESTORED = 9; // detail: the lowest it went, 10 mV
+constexpr uint8_t EVLOG_SCRIPT_FAULT = 10;   // detail: SCRIPT_FAULT_*
+constexpr uint8_t EVLOG_ASLEEP = 11;
+constexpr uint8_t EVLOG_AWAKE = 12;
+constexpr uint8_t EVLOG_KIND_COUNT = 13;
+// A version in a record's 16 bits: major.minor.patch, minor and patch up to 63.
+constexpr uint16_t evlogVersion(int major, int minor, int patch)
+{
+    return uint16_t(((major & 0xF) << 12) | ((minor & 0x3F) << 6) | (patch & 0x3F));
+}
+#pragma pack(push, 1)
+struct EventLogHeader {
+    uint16_t held;     // records held
+    uint16_t capacity; // records the log holds
+    uint16_t first;    // the index of the first record that follows
+    uint16_t boot;     // this start's number
+    uint32_t time_s;   // seconds since this start, now
+};
+struct EventRecord {
+    uint32_t seq;     // 1.. since the log was cleared
+    uint32_t time_s;  // seconds since the start it happened in
+    uint16_t boot;    // that start's number
+    uint8_t kind;     // EVLOG_*; 0: lost to a power cut in its write
+    uint8_t bus;      // 1..3 for a bus's event, 0 otherwise
+    uint16_t detail;  // by kind
+    uint16_t check;   // the unit's CRC; not read here
+};
+#pragma pack(pop)
+static_assert(sizeof(EventLogHeader) == 12 && sizeof(EventRecord) == 16,
+              "must match the 2.0 line's protocol.h");
 // Kept without a write limit (FRAM): writing them often costs nothing.
 constexpr uint16_t CAPACITY_RETAINED_NO_WEAR = 0x0001;
 // Any channel can be kept across power cycles (SIG_BITS_RETAIN), not only the
@@ -1958,6 +2397,10 @@ constexpr uint16_t CAPACITY_RETAINED_CHANNELS = 0x0002;
 constexpr uint16_t CAPACITY_CRC8_WHOLE_ID = 0x0001;  // CRC8_ELEM_ID_ALL
 constexpr uint16_t CAPACITY_CRC8_DATA_RUNS = 0x0002; // CRC8_ELEM_DATA_RUN
 constexpr uint16_t CAPACITY_CRC8_LONG_RULES = 0x0004; // records of 8, rules of up to 70
+// THE CHECKSUM RULE (store v26, firmware 2.1.0): CRCs of 16 bits, SUM and XOR
+// of 4..16 bits at any start bit, nibbles, NEGATE, and the LENGTH and DATAID
+// elements (Crc8Config's last six bytes).
+constexpr uint16_t CAPACITY_CRC8_ALGORITHMS = 0x0008;
 // CapacityExtension.can_features: CAN FD data phases of 4, 5 and 8 Mbit/s (an
 // 80 MHz CAN clock and transmitter delay compensation). Without it a unit
 // runs data phases to 2 Mbit/s.
@@ -1976,6 +2419,24 @@ constexpr uint16_t CAPACITY_CAN_SELECTOR_32 = 0x0008;
 // (SIG_FLAG_RX_MUXHI_*). Its report is format 2 from then, an extension of
 // the 2.0's block as far as can_features.
 constexpr uint16_t CAPACITY_CAN_SELECTOR_32_RX = 0x0010;
+// A CAN Triple 2.0 from firmware 2.1.0 (store v26), the gateway's functions:
+// messages sent on a change, on an event and on receipt (MessageOptionConfig
+// tx_mode); alive counters (MSGOPT_COUNTER); received identifiers taken under a
+// mask (MSGOPT_ID_MASK); vehicle sleep (ControlCanPayload.idle_ms and the
+// device channels DEVCH_ASLEEP and DEVCH_BUS_IDLE_BASE); and a frame of more
+// than 8 bytes for a classic bus dropped and counted in Tx Dropped, where the
+// peripheral would have sent its first eight.
+constexpr uint16_t CAPACITY_CAN_TX_MODES       = 0x0020;
+constexpr uint16_t CAPACITY_CAN_ALIVE_COUNTERS = 0x0040;
+constexpr uint16_t CAPACITY_CAN_RX_ID_MASK     = 0x0080;
+constexpr uint16_t CAPACITY_CAN_BUS_SLEEP      = 0x0100;
+constexpr uint16_t CAPACITY_CAN_FD_CLASSIC_DROP = 0x0200;
+// The unit answers diagnostic requests as an ECU (UDSFLAG_RESPONDER,
+// MSGRX_DIAG_REQUEST, MSGTX_DIAG_RESPONSE).
+constexpr uint16_t CAPACITY_CAN_DIAG_RESPONDER = 0x0400;
+// A UDS request message's channels are packed over its request's bytes as it
+// comes due (live data in a request: a value to write, a computed key).
+constexpr uint16_t CAPACITY_CAN_UDS_REQUEST_CHANNELS = 0x0800;
 // CapacityExtension.build_flags: a PRODUCTION build, which sets the chip's
 // readout protection the first time it starts, licensed or not. Clear: a
 // development build, which leaves it alone unless the unit is licensed.
@@ -2148,8 +2609,12 @@ constexpr uint16_t EXPECTED_STORE_VERSION = 20;
 // the layout identity over the records' sizes alone. A Send asks which line
 // the unit is (its hardware report) and expects that line's number.
 // 22 since its CRC8 record holds 8 elements (long rules, above); 23 since its
-// sixteenth table, the UDS requests.
-constexpr uint16_t EXPECTED_STORE_VERSION_2 = 24;
+// sixteenth table, the UDS requests; 24 since compound identifiers of 4 bytes;
+// 25 since lookup tables of any shape, its seventeenth and eighteenth tables;
+// 26 since firmware 2.1.0's gateway functions: the message options, its
+// nineteenth table, the checksum rule's 32-byte CRC8 record and the bus setup's
+// idle time.
+constexpr uint16_t EXPECTED_STORE_VERSION_2 = 26;
 
 #pragma pack(pop)
 
@@ -2396,7 +2861,7 @@ static_assert(offsetof(MonitorStreamPayload, data) == MONITOR_HEADER_BYTES,
 static_assert(sizeof(SignalValueEntry) == 6, "must match firmware");
 static_assert(sizeof(CounterConfig) == 32, "must match firmware");
 static_assert(sizeof(DeviceChannelsConfig) == 82, "must match firmware"); // 41 * 2
-static_assert(sizeof(DeviceChannelsExtConfig) == 14, "must match firmware"); // 7 * 2
+static_assert(sizeof(DeviceChannelsExtConfig) == 24, "must match firmware"); // 12 * 2 (2.1.0)
 static_assert(DEVCH_ONTIME == 0, "Device OnTime must stay at offset 0 — see above");
 static_assert(sizeof(TimerConfig) == 32, "must match firmware");
 static_assert(sizeof(ConstantConfig) == 7, "must match firmware");
@@ -2429,6 +2894,14 @@ static_assert(offsetof(Crc8Config, elem_type) + CRC8_V2_RECORD_ELEMENTS == V2_CR
                   && offsetof(Crc8Config, elem_value) == V2_CRC8_VALUES_AT
                   && V2_CRC8_VALUES_BYTES == CRC8_V2_RECORD_ELEMENTS,
               "the 2.0 CRC8 record is the 1.x one's fields, 8 types and 8 values");
+// And from its store v26, 32 bytes: those two runs, then the checksum rule's six
+// bytes, which ours keeps after the 1.x record.
+constexpr int V2_CRC8_RULE_AT = CRC8_1X_RECORD_BYTES, V2_CRC8_RULE_BYTES = 6;
+static_assert(offsetof(Crc8Config, algo_width) == V2_CRC8_RULE_AT
+                  && offsetof(Crc8Config, start_bit) + 2 == V2_CRC8_RULE_AT + V2_CRC8_RULE_BYTES
+                  && V2_CRC8_RULE_AT + V2_CRC8_RULE_BYTES == int(sizeof(Crc8Config)),
+              "the checksum rule's six bytes follow the 1.x record");
+constexpr int V2_CRC8_V26_BYTES = V2_CRC8_BYTES + V2_CRC8_VALUES_BYTES + V2_CRC8_RULE_BYTES; // 32
 static_assert(sizeof(Table2x16Def) == 70, "must match firmware");
 static_assert(sizeof(Table2x16Out) == 64, "must match firmware");
 // 6 indices + 3 counts + 8*4 X sites + 8*4 Y sites = 73 (padded slot 80), and
@@ -2436,9 +2909,19 @@ static_assert(sizeof(Table2x16Out) == 64, "must match firmware");
 static_assert(sizeof(Table8x8Def) == 73, "must match firmware");
 static_assert(sizeof(Table8x8GridRow) == 32, "must match firmware Table8x8Row");
 static_assert(sizeof(IntegratorConfig) == 30, "must match firmware");
-static_assert(sizeof(Crc8Config) == 40, "must match firmware");
+static_assert(sizeof(Crc8Config) == 46 && CRC8_1X_RECORD_BYTES == 40,
+              "must match firmware: the 1.x record, then the 2.0's six bytes of store v26");
 static_assert(sizeof(UdsConfig) == 82, "must match firmware (2.0 line, store v23)");
-static_assert(sizeof(ControlCanPayload) == 11, "must match firmware");
+static_assert(sizeof(MessageOptionConfig) == 24, "must match firmware (2.0 line, store v26)");
+static_assert(sizeof(PidConfig) == 64 && offsetof(PidConfig, setpoint) == 20
+                  && offsetof(PidConfig, flags) == 60,
+              "must match firmware (2.0 line, store v26)");
+static_assert(sizeof(TableDef) == 24, "must match firmware (2.0 line, store v25)");
+static_assert(sizeof(TableChunk) == TABLE_CHUNK_BYTES && TABLE_CHUNK_BYTES == 32,
+              "must match firmware (2.0 line, store v25)");
+static_assert(sizeof(ControlCanPayload) == 13
+                  && offsetof(ControlCanPayload, idle_ms) == CONTROL_CAN_V1_BYTES,
+              "must match firmware: the 11 bytes every unit takes, then the 2.0's idle time");
 static_assert(sizeof(FwUpdateBeginPayload) == 16, "must match firmware");
 static_assert(sizeof(FwUpdateStatus) == 32, "must match firmware");
 static_assert(sizeof(FwUpdateStatus2) == 20, "must match the 2.0 firmware");
@@ -2447,7 +2930,7 @@ static_assert(sizeof(ScriptStatus) == 29, "must match firmware");
 static_assert(sizeof(CapacityReportHeader) == 4, "must match firmware");
 static_assert(sizeof(CapacityEntry) == 4, "must match firmware");
 static_assert(sizeof(CapacitySlice) == 4, "must match the 2.0 firmware");
-static_assert(sizeof(CapacityExtension) == 300, "must match the 2.0 firmware");
+static_assert(sizeof(CapacityExtension) == 340, "must match the 2.0 firmware (2.1.0; 332 on 2.0.12)");
 static_assert(sizeof(HardwareReport) == 48, "must match firmware");
 
 // Host->device wire frame limit. This was 127 for years because the firmware's

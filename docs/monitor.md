@@ -29,6 +29,18 @@ With device firmware 1.0.12 or newer, two more columns appear: **Override** and 
 - **The lease.** The device drops every override on its own about three seconds after it last heard from this window, which refreshes them each second while anything is pinned. A pulled cable or a crashed Manager therefore cannot leave a pinned value driving a transmit message. If the refresh fails, the window unticks everything and says so.
 - On older firmware the two columns are absent and the label above the grid says what is needed.
 
+<a id="plot"></a>
+
+### Plotting channels against time
+
+**Plot…**, beside Show All, opens the **Live Plot**: up to eight channels drawn against time as the device sends them, each in a lane of its own scaled to what it read in the window — so an engine speed in thousands and a flag of 0 or 1 can be watched together without one flattening the other. Each lane shows the channel's name, its latest value with its unit, and the highest and lowest it read in the window. It works with any unit and firmware that sends live values.
+- **Channels…** chooses what is plotted, top to bottom, with the same picker as Select Channels…. The first time, the plot takes the grid's chosen channels; after that it remembers its own.
+- **Window** is how much is shown: the last 10 s, 30 s, 1 minute or 5 minutes.
+- **Pause** holds the trace still to be read; readings that arrive while paused are not recorded. **Resume** carries on. **Clear** starts the trace again.
+- **Save CSV…** writes what the plot holds: a column of times in seconds and a column for each channel.
+
+The plot is drawn from the same value stream as this grid, at the rate the device sends it; a spike shorter than a pixel of the window is still drawn. Closing Monitor Channels closes the plot.
+
 ## CAN Viewer (F4)
 
 Choose **Online → CAN Viewer…** or press **F4**. The viewer shows raw frames from all three buses as they arrive, with columns **Time (s)**, **Bus**, **Dir** (Rx or Tx), **ID**, **Len** and **Data**, plus a **Count** column in [Overwrite Mode](#overwrite). Standard IDs are shown as three hex digits (0x123), extended IDs as eight (0x18FEF100).

@@ -286,6 +286,12 @@ const QList<Channel> &ChannelCatalog::deviceChannels()
                        4294967295.0, DEVCH_TX_DROPPED_BASE + bus0);
         }
 
+        // From here on, every device channel is the CAN Triple 2.0's alone
+        // (Channel::canTriple2Only): the original CAN Triple's firmware is
+        // frozen at 1.0.16, whose last channels are the Tx Dropped counts above.
+        // A configuration made for it neither lists nor maps these unless it
+        // reads one, which then reads 0 (mapToDevice says so).
+        //
         // The supply (extended ids 44..47): measured by the CAN Triple 2.0,
         // which reports HW_FEAT_SUPPLY_SENSE; a 1.x unit publishes 0. The
         // supply input averaged over 100 ms; its lowest and highest single
@@ -295,16 +301,53 @@ const QList<Channel> &ChannelCatalog::deviceChannels()
         // attached. u16 at two decimals reaches 655.35 V, far past the input's
         // 36.3 V full scale.
         mcuChannel("Device Supply Voltage", "Voltage", "V", "u16", 2, 0.01, 0.0, 40.0,
-                   DEVCH_SUPPLY);
+                   DEVCH_SUPPLY)
+            .canTriple2Only = true;
         mcuChannel("Device Supply Voltage Minimum", "Voltage", "V", "u16", 2, 0.01, 0.0,
-                   40.0, DEVCH_SUPPLY_MIN);
+                   40.0, DEVCH_SUPPLY_MIN)
+            .canTriple2Only = true;
         mcuChannel("Device Supply Voltage Maximum", "Voltage", "V", "u16", 2, 0.01, 0.0,
-                   40.0, DEVCH_SUPPLY_MAX);
+                   40.0, DEVCH_SUPPLY_MAX)
+            .canTriple2Only = true;
         mcuChannel("Device USB Supply Voltage", "Voltage", "V", "u16", 2, 0.01, 0.0, 10.0,
-                   DEVCH_USB_SUPPLY);
+                   DEVCH_USB_SUPPLY)
+            .canTriple2Only = true;
+        // Vehicle sleep (extended ids 48..51; a CAN Triple 2.0 from firmware
+        // 2.1.0): 1 while the unit is asleep — every bus Connections watches has
+        // been quiet its idle time, and the unit sends none of its own traffic —
+        // and how long each bus has gone without receiving a frame, in seconds
+        // at 0.01 s, counted from boot on a bus never heard. Earlier firmware,
+        // and the CAN Triple, publish neither; they read 0 there.
+        mcuChannel("Device Asleep", "Boolean", "No/Yes", "boolean", 0, 1.0, 0.0, 1.0,
+                   DEVCH_ASLEEP)
+            .canTriple2Only = true;
+        for (int bus0 = 0; bus0 < DEVCH_BUS_COUNT; ++bus0) {
+            const QByteArray name =
+                QStringLiteral("Device CAN%1 Idle Time").arg(bus0 + 1).toLatin1();
+            mcuChannel(name.constData(), "Time", "s", "u32", 2, 0.01, 0.0, 42949672.95,
+                       DEVCH_BUS_IDLE_BASE + bus0)
+                .canTriple2Only = true;
+        }
+        // Whether the device script runs (extended id 52; a CAN Triple 2.0
+        // from firmware 2.1.0): 1 while one is loaded, verified and has not
+        // faulted, 0 with none and once a fault has suspended it, so a User
+        // Condition can put what the script drives to safe values. Earlier
+        // firmware, and the CAN Triple, do not publish it; it reads 0 there.
+        mcuChannel("Device Script Running", "Boolean", "No/Yes", "boolean", 0, 1.0, 0.0, 1.0,
+                   DEVCH_SCRIPT_RUNNING)
+            .canTriple2Only = true;
         return list;
     }();
     return channels;
+}
+
+QList<Channel> ChannelCatalog::deviceChannelsFor(bool canTriple2)
+{
+    QList<Channel> out;
+    for (const Channel &c : deviceChannels())
+        if (canTriple2 || !c.canTriple2Only)
+            out.append(c);
+    return out;
 }
 
 Channel ChannelCatalog::deviceChannelById(int id)
@@ -326,7 +369,7 @@ bool ChannelCatalog::isDeviceChannel(const QString &name)
 QList<Channel> ChannelCatalog::allChannels() const
 {
     QList<Channel> all = m_userChannels;
-    all.append(deviceChannels());
+    all.append(deviceChannelsFor(m_forCanTriple2));
     std::sort(all.begin(), all.end(),
               [](const Channel &a, const Channel &b) { return a.name.localeAwareCompare(b.name) < 0; });
     return all;

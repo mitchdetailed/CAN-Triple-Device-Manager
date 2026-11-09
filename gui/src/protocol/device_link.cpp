@@ -61,6 +61,8 @@ bool DeviceLink::isReadResponse(quint8 cmd)
     case CMD_READ_CRC8_CFG:
     case CMD_READ_UDS_CFG:         // the 2.0's UDS requests (store v23), listed
                                    // in the edit that added the command
+    case CMD_READ_TABLE_DEF:       // the 2.0's lookup tables of any shape (store
+    case CMD_READ_TABLE_DATA:      // v25), likewise, in the edit that added them
     // v2 bootloader. Added in the same edit as the command itself rather than
     // after the symptom appeared — the four entries above learned it the other
     // way round, and each cost a debugging session in which a device answering
@@ -119,6 +121,19 @@ bool DeviceLink::isReadResponse(quint8 cmd)
     // Listed with the command, here and in test_roundtrip's lists.
     // CMD_SET_USB_MODE is NOT here: it is answered with an ACK.
     case CMD_GET_USB_MODE:
+    // Firmware 2.1.0's message options: a range read like the other tables, so
+    // in echoesRequestRange too. It shipped in the fork's first build WITHOUT
+    // either entry — the eighth time — because the classification self-check
+    // built its plans for a CAN Triple and never asked for a 2.0-only table.
+    // That check now builds a 2.0 plan too (test_roundtrip).
+    case CMD_READ_MSG_OPTIONS:
+    // Firmware 2.1.0's PID controllers: a range read like the other tables, in
+    // echoesRequestRange too. Listed with the command, in both lists here and
+    // both in test_roundtrip, so it is not the ninth.
+    case CMD_READ_PID_CFG:
+    // Firmware 2.1.0's event log: its own header and records, no echo of the
+    // request. Listed with the command. CMD_CLEAR_EVENT_LOG is NOT here: an ACK.
+    case CMD_READ_EVENT_LOG:
         return true;
     default:
         return false;
@@ -160,6 +175,10 @@ bool DeviceLink::echoesRequestRange(quint8 cmd)
     case CMD_READ_INTEG_CFG:
     case CMD_READ_SCRIPT:   // bytecode chunks, a range read like any other table
     case CMD_READ_UDS_CFG:  // the 2.0's UDS requests, a range read like the CRC8 rules
+    case CMD_READ_TABLE_DEF:  // the 2.0's lookup tables (store v25): range reads
+    case CMD_READ_TABLE_DATA:
+    case CMD_READ_MSG_OPTIONS: // the 2.0's message options (store v26), likewise
+    case CMD_READ_PID_CFG:     // and its PID controllers (the same store)
     case CMD_READ_CRC8_CFG: // a range read like any other table — see the
                             // sixth-time note in isReadResponse above
     // Echoes u8 kind, u16 start, u16 count: the four bytes compared are kind,

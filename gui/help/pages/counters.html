@@ -150,6 +150,19 @@ counter at its output; the counter says it directly now.</p>
 rather than on the device's 100&nbsp;Hz calculation pass, so a burst of frames
 between two passes is counted in full rather than collapsing into one.</p>
 
+<p class="note" id="messages-1x"><b>On a CAN Triple (1.x), and a CAN Triple 2.0
+before firmware 2.0.3,</b> a message input steps the counter only when the
+counter's previous evaluation — a received frame of any configured message, or
+the 10&nbsp;ms pass — saw no event of that message. Two frames of one message
+with no other configured message received and no pass between them count as one
+step there, so bursts, and a message received faster than every 10&nbsp;ms, are
+under-counted; and a message the device sends every 10&nbsp;ms or faster, with
+nothing received between its transmissions, counts once and then stops.
+<a href="validation-report.html">Validation</a> warns about a counter that counts
+messages on those units. When the message carries a value that changes in every
+frame, such as an alive counter, <b>Follow Changes</b> on that channel counts
+every frame there.</p>
+
 <p class="note"><b>Follow Changes has no message option</b>, and that is not an
 omission. Follow tracks the <em>value</em> of a channel, and a frame arriving has
 no value — only a moment.</p>

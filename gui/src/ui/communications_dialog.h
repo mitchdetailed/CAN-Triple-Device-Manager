@@ -12,6 +12,7 @@
 #include <optional>
 
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -32,9 +33,10 @@ public:
     // offline by design) and means those two actions are refused with a message.
     //
     // `connected` is the connected unit's hardware report, when there is one.
-    // A unit that cannot switch its termination (the CAN Triple 2.0 rev 2.00)
-    // has the Termination Resistor setting greyed out, with the reason: the
-    // setting stays in the configuration for units that can.
+    // A unit that cannot switch its termination (a CAN Triple 2.0 on firmware
+    // before 2.1.0, which assumed the first boards' switches) has the
+    // Termination Resistor setting greyed out, with the reason: the setting
+    // stays in the configuration for units that can.
     explicit CommunicationsDialog(Configuration *config, QWidget *parent = nullptr,
                                   ProtectedCommsProver prover = {},
                                   std::optional<DeviceHardware> connected = std::nullopt);
@@ -45,6 +47,7 @@ private:
         QComboBox *rateCombo = nullptr;
         QComboBox *fdRateCombo = nullptr;
         QComboBox *terminationCombo = nullptr;
+        QDoubleSpinBox *sleepSpin = nullptr; // vehicle sleep's idle time (2.1.0); 0 = not watched
         QTreeWidget *sectionTree = nullptr;
         QListWidget *channelList = nullptr;
         QLabel *availableLabel = nullptr;
@@ -121,6 +124,8 @@ private:
     void onMoveSection(int busIndex, int delta);
     void onRemoveAll(int busIndex);
     void onImportDbc(int busIndex);
+    void onExportDbc(int busIndex); // the bus as a .dbc (1.3.0)
+    void onObdAnswers(int busIndex); // OBD-II answers (2.1.0)
     // Drop the grants rule 3 queued, now that the working copies have reached the
     // document (or been discarded). Called from both accept() and reject(),
     // because a grant that outlives this dialog is exactly what rule 3 exists to

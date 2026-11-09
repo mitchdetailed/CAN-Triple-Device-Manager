@@ -33,7 +33,9 @@
 #include "../scripting/script_compiler.h"
 #include "../scripting/script_simulator.h"
 
+class QGroupBox;
 class QLabel;
+class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
@@ -109,6 +111,21 @@ private:
     // healthy. `context` is "tick" or "run" for the wording.
     void reportResult(const ScriptSimulator::TickResult &r, quint32 peak, int ranTicks);
 
+    // FRAMES (bytecode version 2): the compiled script's buffers, with a frame
+    // to feed each and whether to feed it before every tick, and the frames
+    // its sends queued. Shown only for a script that links messages.
+    void rebuildFramesTable();
+    // Feed the buffers' frames into the simulator: the rows ticked "Each tick"
+    // (before a tick), or the selected rows (Add Frame). False, with the reason
+    // said, when a row's bytes do not read as hex.
+    bool feedFrames(bool eachTickRows);
+    void onAddFrame();
+    // The buffers' held and lost counts after a tick, and its sends in the log.
+    void showFrames(const ScriptSimulator::TickResult &r);
+    void logSent(const QVector<ScriptSimulator::SentFrame> &sent);
+    // Row -> message name, for the listing's links.
+    QHash<quint16, QString> messageNames() const;
+
     Configuration &m_config;
     // The document's target's cost model, in force while the editor is open:
     // its straight-line cost, the listing's charges and the simulator's budget
@@ -144,6 +161,10 @@ private:
     QLabel *m_listingSummary = nullptr;
     QTableWidget *m_channels = nullptr;   // seedable inputs / observed outputs
     QTableWidget *m_state = nullptr;      // persistent registers
+    QGroupBox *m_framesBox = nullptr;     // the buffers and the sends, FRAMES
+    QTableWidget *m_frames = nullptr;     // a row per buffer
+    QListWidget *m_sentLog = nullptr;     // what the script sent
+    QPushButton *m_addFrameButton = nullptr;
     QSpinBox *m_tickCount = nullptr;
     QLabel *m_costLabel = nullptr;
     QPushButton *m_runButton = nullptr;

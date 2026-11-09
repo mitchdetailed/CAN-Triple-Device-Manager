@@ -163,6 +163,22 @@ rules, 8 integrators, and
   passwords the install sets as it lands, and the configuration version it
   stamps on the unit. See `DESIGN.md` for the container format and an honest
   account of what it does and does not defeat.
+- **Gateway functions (1.3.0, a CAN Triple 2.0 on firmware 2.1.0)** — transmit
+  messages sent **On Change** (with a heartbeat), **On Event**, **On Receipt**
+  (a received frame rewritten and sent on at once) or **On Request** (an ECU's
+  answer to a diagnostic request); **alive counters**; receive messages that
+  take a range of identifiers through a **mask** (J1939 from any source);
+  checksums of **CRC-16, Sum and XOR** kinds, with AUTOSAR E2E Data IDs;
+  **vehicle sleep**; **OBD-II…** answers for a scan tool; live values in **UDS
+  requests**; five maths operations with a memory (rate, slew, hold, peak,
+  trough); an **event log** kept on the unit (Online → Event Log…); **PID
+  controllers** (Calculations → PID Controllers…), closed loops the unit runs
+  itself with anti-windup, a smoothed derivative, feed-forward, a bumpless
+  enable and gains from channels; **table()** in device scripts; and the
+  **Device Script Running** channel. On every unit: any transmit period,
+  **Export DBC…**, a **Live Plot** in Monitor Channels, **Invert…** in Tables,
+  and bitwise operators and functions in device scripts. Help → Contents,
+  "Gateway Functions", covers them.
 
 ## Build
 

@@ -224,9 +224,20 @@ struct CommsSection {
     int udsBlockSize = 0;         // the flow control the unit sends: block size (0: all)
     int udsStMin = 0;             // ... and STmin, ms (0..127)
     QString udsResultChannel;     // told how each request ended; empty: none
+    // Channels packed over the request's bytes each time it goes (a CAN Triple
+    // 2.0 from firmware 2.1.0, DeviceCapacity::udsRequestChannels): live data in
+    // a request — the value a 2E writes, the key a 27 sends — laid out over
+    // udsRequest's bytes as a transmit message's rows over its frame, in the
+    // section's byte order. They READ their channels, as transmit rows do.
+    QList<CommsChannelRow> udsRequestRows;
     bool routeEnable = false;         // CAN Triple extra: gateway this message
     int routeBusMask = 0;             // bit0=CAN1 bit1=CAN2 bit2=CAN3
     bool cyclic = true;               // transmit only: false = Triggered
+    // Transmit only: sent by the device script alone (send() in Lua;
+    // MSGTX_SCRIPT_ONLY), never on a period or a trigger, so cyclic,
+    // transmitCondition and the rate are not read. A CAN Triple 2.0 from
+    // firmware 2.0.12 (DeviceCapacity::scriptFrames).
+    bool scriptSent = false;
     int transmitRateHz = 50;          // transmit only (UI field)
     int transmitPeriodMs = 0;         // authoritative period when > 0 (else derived
                                       // from rate); set on Get so any device period
@@ -410,21 +421,119 @@ struct CommsSection {
     struct CrcElement {
         // The model's numbering. The first four are the wire's CRC8_ELEM_*
         // values too; a run is spelt on the wire as CRC8_ELEM_DATA_RUN | first,
+        // and Length and DataId as CRC8_ELEM_LENGTH and CRC8_ELEM_DATAID,
         // which device_mapper.cpp does.
-        enum Type { Id = 0, Data = 1, Raw = 2, IdAll = 3, DataRun = 4 };
+        enum Type { Id = 0, Data = 1, Raw = 2, IdAll = 3, DataRun = 4, Length = 5, DataId = 6 };
         int type = Data;
         int value = 0;
         int last = 0;          // DataRun: the last byte, 0..63
         bool lsbFirst = false; // IdAll: the least significant byte first
+        // DataId (a CAN Triple 2.0 from 2.1.0): value is the byte the frame's
+        // 4-bit counter is in, and this says it is the byte's high nibble.
+        bool highNibble = false;
     };
     QString crcChannel;
     int crcByteLocation = 0;   // 0..7; 0..63 on a CAN Triple 2.0
-    int crcPolynomial = 0x00;  // 0x00..0xFF
-    int crcInitValue = 0x00;
-    int crcFinalXor = 0x00;
+    int crcPolynomial = 0x00;  // 0x00..0xFF; 0x0000..0xFFFF for a CRC-16
+    int crcInitValue = 0x00;   // the seed, the same width
+    int crcFinalXor = 0x00;    // the final XOR, the same width
     bool crcRefIn = false;
     bool crcRefOut = false;
     QList<CrcElement> crcElements; // 1..15 (CRC8_MAX_ELEMENTS)
+    // THE CHECKSUM RULE (a CAN Triple 2.0 from firmware 2.1.0, schema 28;
+    // DeviceCapacity::crc8Algorithms): beside the CRC-8 above, a CRC of 16
+    // bits, a SUM or an XOR (crcAlgorithm, CHKALGO_*), crcWidth bits wide (a
+    // CRC: 8 or 16; a SUM or an XOR 4..16), its least significant bit at bit
+    // crcBitOffset of byte crcByteLocation in the section's byte order (its
+    // Alignment, as a channel's), of whole bytes or of nibbles (crcNibbles, a
+    // SUM or an XOR), negated (crcNegate). crcDataIds: the sixteen Data IDs a
+    // DataId element picks from by the frame's counter (AUTOSAR E2E profile 2),
+    // empty without one. The defaults are the CRC-8 every rule before was.
+    int crcAlgorithm = 0;
+    int crcWidth = 8;
+    int crcBitOffset = 0;
+    bool crcNegate = false;
+    bool crcNibbles = false;
+    QList<int> crcDataIds;
+
+    // THE GATEWAY'S FUNCTIONS (a CAN Triple 2.0 from firmware 2.1.0, schema 28;
+    // wire_structs.h, MESSAGE OPTIONS). Each is written to a .ct3 only when
+    // set, so a file that uses none of them is the file it always was.
+    //
+    // How a transmit message goes beyond Cyclic, Triggered and Device Script:
+    //   OnChange   when what its frames carry changes, txGapMs apart at the
+    //              least, and on its transmit rate as a heartbeat whatever they
+    //              carry unless txHeartbeat is off.
+    //   OnEvent    on the rising edge of the User Condition transmitCondition
+    //              names (the one Triggered names): txRepeats frames, txGapMs
+    //              apart.
+    //   OnReceipt  composed over each frame the receive message (txSourceBus,
+    //              txSourceMessage) brings, at once — its bytes as received,
+    //              this message's channels packed over them — on this message's
+    //              bus and identifier; txGapMs the least time between, the
+    //              frames inside it not forwarded; txKeepLength the received
+    //              frame's length rather than this message's.
+    //   OnRequest  as an ECU's answer to the diagnostic request below
+    //              (DeviceCapacity::diagResponder), and never otherwise.
+    // Standard is Cyclic or Triggered, as `cyclic` says.
+    enum class TxMode { Standard = 0, OnChange = 1, OnEvent = 2, OnReceipt = 3, OnRequest = 4 };
+    TxMode txMode = TxMode::Standard;
+    int txGapMs = 0;
+    int txRepeats = 1;
+    bool txHeartbeat = true;
+    int txSourceBus = 0;          // OnReceipt: 1..3; 0 = unset
+    QString txSourceMessage;      // OnReceipt: the receive section, by name
+    bool txKeepLength = false;
+    // AN ALIVE COUNTER (transmit): counterBits (1..16) with its least
+    // significant bit at counterStartBit, in the section's byte order, from
+    // counterMin to counterMax by counterStep a frame and round again (a
+    // maximum below the minimum: the field's whole range), packed before the
+    // checksum so it covers it. A frame that replaces one still waiting keeps
+    // that one's value. counterChannel is told each value sent; empty: none.
+    bool counterEnabled = false;
+    int counterStartBit = 0;
+    int counterBits = 4;
+    int counterMin = 0;
+    int counterMax = 15;
+    int counterStep = 1;
+    QString counterChannel;
+    // A RECEIVED IDENTIFIER'S MASK (receive): the frames whose identifier
+    // matches baseAddress where rxIdMask has a 1, wherever no receive message
+    // has the identifier exactly; the identifier's other bits, gathered low to
+    // high, are told to rxIdChannel (empty: none) before the frame's channels
+    // are worked out. J1939's parameter group from any source: 0x03FFFF00.
+    bool rxMasked = false;
+    quint32 rxIdMask = 0x1FFFFFFF;
+    QString rxIdChannel;
+    // A DIAGNOSTIC ANSWER (TxMode::OnRequest; a CAN Triple 2.0 from firmware
+    // 2.1.0; wire_structs.h, UDSFLAG_RESPONDER). The unit answers, as an ECU
+    // would, a request whose bytes are diagRequest exactly (1..7, a single
+    // frame: 01 0C, 09 02, 22 F1 90) arriving on diagRequestAddress (the
+    // physical address, 0x7E0) or, with diagFunctional, on
+    // diagFunctionalAddress (every ECU's, 0x7DF), in the section's frame format.
+    // The answer goes out on this message's identifier (0x7E8): diagFixed's
+    // bytes (41 0C), then the message's frame of messageLengthBytes (0: none),
+    // its channels packed as any transmit message's; up to 7 bytes in one
+    // frame, a longer answer under the tester's flow control. Its frames are
+    // padded to 8 with diagPadByte (-1: not padded). diagCountChannel is
+    // counted up by one for each answer sent (empty: none). Never compound,
+    // never with a counter or a checksum, and its rate and trigger are not read.
+    quint32 diagRequestAddress = 0x7E0;
+    bool diagFunctional = true;
+    quint32 diagFunctionalAddress = 0x7DF;
+    QByteArray diagRequest;
+    QByteArray diagFixed;
+    int diagPadByte = 0x00;
+    QString diagCountChannel;
+    bool isDiagAnswer() const { return isTransmit() && txMode == TxMode::OnRequest; }
+    // Whether this section needs a message options record (the mapper's test).
+    // A diagnostic answer's is a UDS record instead.
+    bool hasMessageOptions() const
+    {
+        return (isTransmit() && !isUds() && txMode != TxMode::OnRequest
+                && (txMode != TxMode::Standard || counterEnabled))
+               || (isReceive() && rxMasked);
+    }
 
     bool isReceive() const { return device == SectionDevice::ReceiveMessage; }
     bool isTransmit() const
@@ -486,6 +595,11 @@ struct BusConfig {
     int rateKbps = 1000;
     int dataRateKbps = 0; // 0 = classic CAN; > rateKbps = CAN FD with BRS
     bool termination = false; // 120Ω termination resistor on this bus (v9 firmware)
+    // VEHICLE SLEEP (a CAN Triple 2.0 from firmware 2.1.0, schema 28): the bus
+    // is watched, and quiet once it has received nothing for this long; while
+    // every watched bus is quiet the unit sends none of its own traffic, so a
+    // parked vehicle's network is not kept awake. 0: not watched.
+    int sleepIdleMs = 0;
     QList<CommsSection> sections;
 
     // The DEVICE's own test, mirrored: the firmware picks the FD bring-up only
@@ -803,6 +917,52 @@ struct IntegratorRow {
     static IntegratorRow fromJson(const QJsonObject &o);
 };
 
+// PID controller (Calculations > PID Controllers; a CAN Triple 2.0 from
+// firmware 2.1.0, wire_structs.h PidConfig). A closed loop the unit runs itself
+// on every 10 ms pass: it drives its output channel so that its measured channel
+// follows the setpoint,
+//
+//   output = feed-forward + Kp e + I + Kd d,   e = setpoint - measured
+//
+// held to the output limits, the integral growing by Ki e each second and no
+// further than takes the output to a limit, d the rate of change of the
+// measurement (or of the error), smoothed. A negative Kp, Ki and Kd make a
+// reverse-acting loop (more output, lower measurement: cooling). The setpoint
+// and each gain are a fixed value or a channel (gain scheduling).
+struct PidRow {
+    QString outputChannel;          // generated
+    QString measureChannel;         // the process value
+    bool setpointIsChannel = false;
+    QString setpointChannel;
+    double setpointValue = 0;
+    bool kpIsChannel = false;
+    QString kpChannel;
+    double kp = 1;                  // output units per unit of error
+    bool kiIsChannel = false;
+    QString kiChannel;
+    double ki = 0;                  // ... per unit of error per second
+    bool kdIsChannel = false;
+    QString kdChannel;
+    double kd = 0;                  // ... per unit of error per second of change
+    QString feedForwardChannel;     // added to the output (empty = none)
+    QString enableChannel;          // runs while > 0 (empty = always)
+    QString trackChannel;           // the output while disabled (empty = the feed-forward)
+    QString resetChannel;           // the integral is 0 while > 0 (empty = never)
+    double outMin = 0;              // outMax <= outMin: no limits
+    double outMax = 100;
+    double iMin = 0;                // iMax <= iMin: none of its own
+    double iMax = 0;
+    double derivativeFilter = 0;    // s, the derivative's smoothing (<= 0: none)
+    bool derivativeOnError = false; // of the error rather than the measurement
+    double deadband = 0;            // |e| at or under it counts as 0
+    bool active = true;
+
+    // Every channel the controller reads, for the rename and validation walks.
+    QStringList inputChannels() const;
+    QJsonObject toJson() const;
+    static PidRow fromJson(const QJsonObject &o);
+};
+
 // Constant (Calculations > Constants). Essentially a custom channel (name +
 // data type + decimals, with range derived from the type) that carries a fixed
 // Value written into its generated channel every evaluation pass. Unlike a full
@@ -877,6 +1037,72 @@ struct Table8x8Row {
     static Table8x8Row fromTable4x4Json(const QJsonObject &o);
 };
 
+// LOOKUP TABLES (Calculations > Tables, schema 26): one kind of table, of any
+// size, where the 2x16 and the 8x8 had fixed shapes (Mitch, 2026-11-01), with
+// one, two or three inputs, its AXES (Mitch, 2026-11-02: an axis is an input;
+// the output is what the table holds). A 1-AXIS table maps its X input to its
+// output through the X sites and a value at each; a 2-AXIS one maps X and Y
+// through a grid of values; a 3-AXIS one maps X, Y and Z through a grid at each
+// Z site, every grid over the same X and Y sites. Each axis interpolates or
+// holds the nearest site, and clamps at its ends. Each axis keeps its sites in
+// a data type with decimal places of its own (Default: the input channel's),
+// and the values are in the output's.
+//
+// A CAN Triple 2.0 from firmware 2.0.12 keeps every number in its type, up to
+// TABLE_MAX_SITES a side (DeviceCapacity::flexibleTables). Any other target
+// runs a 1-axis table of up to 16 sites as a 2x16 and a 2-axis one of up to
+// 8 x 8 as an 8x8, in floats, and no 3-axis table; a larger one is refused,
+// and Check Channels says why. The two older rows above remain only to read
+// older documents and to carry a table to such a target (lookup_table.h).
+struct TableAxis {
+    QString channel;                 // input channel
+    // Default: the input channel's own data type and decimal places, looked up
+    // when the table is checked or sent, so a change to the channel carries over
+    // (resolveAxisType, lookup_table.h). Otherwise the two below.
+    bool channelType = true;
+    QString dataType = QStringLiteral("float"); // u8/u16/u32/s8/s16/s32/float
+    int decimalPlaces = 0;
+    bool interp = true;              // interpolated, or discrete-centered
+    QList<double> sites;             // ascending
+
+    QJsonObject toJson() const;
+    static TableAxis fromJson(const QJsonObject &o);
+};
+
+struct LookupTable {
+    int axes = 1;                    // 1: X; 2: X and Y; 3: X, Y and Z
+    QString outputChannel;           // generated channel, the values the table holds
+    // The output's type as the table last saw it, u8/u16/u32/s8/s16/s32/float/
+    // boolean. The output CHANNEL's own type, set in Edit Custom Channel, is
+    // what the values are in (tableValueType, lookup_table.h); this stands in
+    // only while the catalogue holds no such channel, and makes it when the
+    // Tables dialog first registers it.
+    QString dataType = QStringLiteral("float");
+    int decimalPlaces = 0;
+    TableAxis x;
+    TableAxis y;                     // a 2- or 3-axis table's
+    TableAxis z;                     // a 3-axis table's
+    // A grid per Z site (one without a Z axis), a row per Y site (one without a
+    // Y axis), a value per X site: values[(zi * yCount() + yi) * xCount() + xi].
+    QList<double> values;
+    bool active = true;
+
+    bool hasY() const { return axes >= 2; }
+    bool hasZ() const { return axes == 3; }
+    int xCount() const { return int(x.sites.size()); }
+    int yCount() const { return hasY() ? int(y.sites.size()) : 1; }
+    int zCount() const { return hasZ() ? int(z.sites.size()) : 1; }
+    int cellCount() const { return xCount() * yCount() * zCount(); }
+
+    QJsonObject toJson() const;
+    static LookupTable fromJson(const QJsonObject &o);
+    // An older document's 2x16 or 8x8 (a 4x4 loads as an 8x8): the same table,
+    // its axes floats until adoptChannelTypes (lookup_table.h) finds their
+    // sites fit their channels' own types.
+    static LookupTable fromTable2x16(const Table2x16Row &t);
+    static LookupTable fromTable8x8(const Table8x8Row &t);
+};
+
 // Rewrite every channel reference in one row family from `oldName` to
 // `newName` (case-insensitively, like all channel matching), returning how
 // many references changed. One overload per family, defined side by side in
@@ -895,8 +1121,8 @@ int renameChannelRefs(QList<ConditionRow> &rows, const QString &oldName, const Q
 int renameChannelRefs(QList<CounterRow> &rows, const QString &oldName, const QString &newName);
 int renameChannelRefs(QList<TimerRow> &rows, const QString &oldName, const QString &newName);
 int renameChannelRefs(QList<IntegratorRow> &rows, const QString &oldName, const QString &newName);
+int renameChannelRefs(QList<PidRow> &rows, const QString &oldName, const QString &newName);
 int renameChannelRefs(QList<ConstantRow> &rows, const QString &oldName, const QString &newName);
-int renameChannelRefs(QList<Table2x16Row> &rows, const QString &oldName, const QString &newName);
-int renameChannelRefs(QList<Table8x8Row> &rows, const QString &oldName, const QString &newName);
+int renameChannelRefs(QList<LookupTable> &rows, const QString &oldName, const QString &newName);
 
 } // namespace ct

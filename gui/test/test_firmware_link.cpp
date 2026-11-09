@@ -4625,13 +4625,16 @@ static void testTransmitCrc8Stamping()
     // The first draft of this feature sat on 0x38/0x39, which belong to
     // FW_UPDATE_BEGIN/DATA, and only the updater's own tests noticed the
     // dispatch eating its frames.
-    QVector<ct::Crc8Config> ruleVec;
+    // Each record in the CAN Triple's form: the Manager's struct is the superset
+    // of both lines, and this unit's record is its first CRC8_1X_RECORD_BYTES.
+    QByteArray ruleBytes(4, 0);
+    ruleBytes[2] = 3;
     for (const ct::Crc8Config &r : rules)
-        ruleVec.append(r);
-    CHECK(expectAck(ct::CMD_WRITE_CRC8_CFG, writeChunk(quint16(0), ruleVec, 0, 3)));
+        ruleBytes.append(reinterpret_cast<const char *>(&r), ct::CRC8_1X_RECORD_BYTES);
+    CHECK(expectAck(ct::CMD_WRITE_CRC8_CFG, ruleBytes));
     const QByteArray rb = readRange(ct::CMD_READ_CRC8_CFG, 0, 3);
-    CHECK(rb.size() == 4 + 3 * int(sizeof(ct::Crc8Config)));
-    CHECK(std::memcmp(rb.constData() + 4, rules, 3 * sizeof(ct::Crc8Config)) == 0);
+    CHECK(rb.size() == 4 + 3 * ct::CRC8_1X_RECORD_BYTES);
+    CHECK(rb.mid(4) == ruleBytes.mid(4));
 
     engine_tick(10);
 
@@ -5045,17 +5048,19 @@ static void testBusSetupReadback(const SerialProtoCallbacks *restore)
         req.data_baud_rate = wanted[i].dataBaud;
         req.termination = wanted[i].term;
         CHECK(expectAck(ct::CMD_CONTROL_CAN,
-                        QByteArray(reinterpret_cast<const char *>(&req), sizeof(req))));
+                        QByteArray(reinterpret_cast<const char *>(&req), ct::CONTROL_CAN_V1_BYTES)));
     }
 
+    // The CAN Triple's records are 11 bytes (no idle_ms).
     const auto packets = exchange(ct::CMD_READ_CAN_SETUP, QByteArray());
     CHECK(packets.size() == 1);
     CHECK(packets[0].cmd == ct::CMD_READ_CAN_SETUP);
-    CHECK(packets[0].payload.size() == 3 * int(sizeof(ct::ControlCanPayload)));
+    CHECK(packets[0].payload.size() == 3 * ct::CONTROL_CAN_V1_BYTES);
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 3 && packets[0].payload.size() == 3 * ct::CONTROL_CAN_V1_BYTES; ++i) {
         ct::ControlCanPayload got{};
-        std::memcpy(&got, packets[0].payload.constData() + i * int(sizeof(got)), sizeof(got));
+        std::memcpy(&got, packets[0].payload.constData() + i * ct::CONTROL_CAN_V1_BYTES,
+                    ct::CONTROL_CAN_V1_BYTES);
         // Positional: slot i must describe bus i + 1, and the firmware stamps
         // the index itself so a host cross-checking it cannot be misled.
         CHECK(got.bus_idx == quint8(i + 1));
@@ -6757,11 +6762,17 @@ static void testUnitChannelsAndPorts()
     ct::DeviceHardware v2 = v1;
     v2.family = ct::BoardFamily::CanTriple2;
     v2.features = ct::HW_FEAT_USB_LINK | ct::HW_FEAT_SUPPLY_SENSE;
-    for (int id = 0; id < ct::DEVCH_TOTAL; ++id)
+    for (int id = 0; id < ct::DEVCH_ASLEEP; ++id)
         CHECK(v2.publishesDeviceChannel(id));
     v2.fwMajor = 2;
     v2.fwMinor = 0;
     v2.fwPatch = 0;
+    for (int id = 0; id < ct::DEVCH_ASLEEP; ++id)
+        CHECK(v2.publishesDeviceChannel(id));
+    // Vehicle sleep's channels: a CAN Triple 2.0 from 2.1.0, and no 1.x.
+    for (int id = ct::DEVCH_ASLEEP; id < ct::DEVCH_TOTAL; ++id)
+        CHECK(!v2.publishesDeviceChannel(id) && !v1.publishesDeviceChannel(id));
+    v2.fwMinor = 1;
     for (int id = 0; id < ct::DEVCH_TOTAL; ++id)
         CHECK(v2.publishesDeviceChannel(id));
 
@@ -8758,7 +8769,7 @@ static void testChannelOverrides(const SerialProtoCallbacks *restore)
     // The extended list's slots as well (firmware 1.0.15): Tx Dropped is the
     // hardware's as much as anything in the header's list.
     ::DeviceChannelsExtConfig ext;
-    for (int i = 0; i < ct::DEVCH_EXT_COUNT; ++i)
+    for (int i = 0; i < DEVCH_EXT_COUNT; ++i) // the firmware's own list
         ext.signal_idx[i] = ct::SIG_MSG_NONE;
     ext.signal_idx[1] = 1;
     engine_set_device_channels_ext(&ext);
@@ -8862,6 +8873,12 @@ static void testExtendedDeviceChannelsTransfer(const SerialProtoCallbacks *resto
     const ct::MappingResult mapped = ct::mapToDevice(cfg);
     CHECK(mapped.ok());
     CHECK(mapped.readsExtendedDeviceChannels);
+    // A CAN Triple configuration: the CAN Triple 2.0's own entries (the
+    // supply on) are unused, and none of those channels takes a slot.
+    for (int id = ct::DEVCH_SUPPLY; id < ct::DEVCH_EXT_END; ++id)
+        CHECK(mapped.tables.deviceChannelsExt.signal_idx[id - ct::DEVCH_EXT_BASE]
+              == ct::SIG_MSG_NONE);
+    CHECK(!mapped.channelToSignal.contains(QStringLiteral("device supply voltage")));
 
     {
         ct::FakeDeviceLink link(firmwareReply);
@@ -8882,9 +8899,14 @@ static void testExtendedDeviceChannelsTransfer(const SerialProtoCallbacks *resto
         TransferOutcome got;
         runTransfer(ct::ConfigTransfer::get(&link), &got);
         CHECK(got.done && got.ok && got.gotTables);
+        // The entries this unit's list has (Tx Dropped and the supply block);
+        // the vehicle sleep block a CAN Triple 2.0 from 2.1.0 adds past them is
+        // not held here, and reads back unused.
         CHECK(std::memcmp(&got.tables.deviceChannelsExt, &mapped.tables.deviceChannelsExt,
-                          sizeof(ct::DeviceChannelsExtConfig))
+                          sizeof(::DeviceChannelsExtConfig))
               == 0);
+        for (int i = int(sizeof(::DeviceChannelsExtConfig) / 2); i < ct::DEVCH_EXT_COUNT; ++i)
+            CHECK(got.tables.deviceChannelsExt.signal_idx[i] == ct::SIG_MSG_NONE);
         // The document a Get rebuilds reads the channel again, from the same slot.
         ct::Configuration back;
         ct::mapFromDevice(got.tables, back, nullptr);
@@ -10081,18 +10103,19 @@ static void factsForCanTriple()
 }
 
 // A 2.0 board as its own glue is expected to describe one: revision 2.00 by
-// default, whose termination switches cannot turn on, so the default features
-// leave termination out while the firmware can drive it.
+// default, with termination among the default features from 2.1.0 (the first
+// boards, whose switches cannot turn on, are not used in production).
 static void factsForCanTriple2()
 {
     g_fakeFacts = HardwareFacts{};
     g_fakeFacts.family = uint8_t(fw::kHwFamilyCanTriple2);
     g_fakeFacts.default_rev_major = 2;
     g_fakeFacts.default_rev_minor = 0;
-    g_fakeFacts.default_features = fw::kHwFeatXcvrStandby | fw::kHwFeatUsbLink
-                                   | fw::kHwFeatQspiFlash | fw::kHwFeatFram
-                                   | fw::kHwFeatRgbLeds | fw::kHwFeatSupplySense;
-    g_fakeFacts.firmware_features = g_fakeFacts.default_features | fw::kHwFeatTermination;
+    g_fakeFacts.default_features = fw::kHwFeatTermination | fw::kHwFeatXcvrStandby
+                                   | fw::kHwFeatUsbLink | fw::kHwFeatQspiFlash
+                                   | fw::kHwFeatFram | fw::kHwFeatRgbLeds
+                                   | fw::kHwFeatSupplySense;
+    g_fakeFacts.firmware_features = g_fakeFacts.default_features;
     g_fakeFacts.package = uint8_t(fw::kHwPackageLqfp100);
     g_fakeFacts.flash_kb = 512;
     g_fakeFacts.dev_id = uint16_t(fw::kHwDevIdStm32g47x);
@@ -10248,7 +10271,7 @@ static void testHardwareReport(const SerialProtoCallbacks *restore)
     // ---- a request carrying anything has confused the command with another
     CHECK(expectNack(ct::CMD_GET_HARDWARE, QByteArray(1, '\0'), ct::ERR_INVALID_LEN));
 
-    // ---- a 2.0 with no descriptor: revision 2.00 assumed, no termination
+    // ---- a 2.0 with no descriptor: revision 2.00 assumed, termination on
     factsForCanTriple2();
     {
         ct::DeviceHardware hw;
@@ -10256,7 +10279,7 @@ static void testHardwareReport(const SerialProtoCallbacks *restore)
         CHECK(hw.reported && hw.family == ct::BoardFamily::CanTriple2);
         CHECK(hw.boardRevSource == ct::HW_REV_SOURCE_DEFAULT);
         CHECK(hw.boardRevisionText() == QStringLiteral("2.00"));
-        CHECK(!hw.hasFeature(ct::HW_FEAT_TERMINATION)); // the 2.00 boards' switches cannot close
+        CHECK(hw.hasFeature(ct::HW_FEAT_TERMINATION)); // the production boards' switches work
         CHECK(hw.hasFeature(ct::HW_FEAT_USB_LINK) && hw.hasFeature(ct::HW_FEAT_QSPI_FLASH)
               && hw.hasFeature(ct::HW_FEAT_FRAM));
         CHECK(hw.qspiBytes == 16u * 1024u * 1024u && hw.framBytes == 8192);
@@ -10264,15 +10287,26 @@ static void testHardwareReport(const SerialProtoCallbacks *restore)
         CHECK(hw.summary() == QStringLiteral("CAN Triple 2.0 rev 2.00, firmware 2.0.0"));
         CHECK(hw.processorText() == QStringLiteral("STM32G47x, 100-pin package"));
     }
-    // ---- a 2.01 board's descriptor turns termination on, with the same image
-    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1,
-                   g_fakeFacts.default_features | fw::kHwFeatTermination);
+    // ---- a 2.01 board's descriptor names its revision, with the same image
+    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, g_fakeFacts.default_features);
     {
         ct::DeviceHardware hw;
         CHECK(readHardwareFromDevice(&hw));
         CHECK(hw.boardRevSource == ct::HW_REV_SOURCE_OTP);
         CHECK(hw.boardRevisionText() == QStringLiteral("2.01"));
         CHECK(hw.hasFeature(ct::HW_FEAT_TERMINATION));
+    }
+    // ---- and one that leaves termination out turns it off: a board whose
+    // switches do not work can still say so
+    factsForCanTriple2();
+    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 0,
+                   g_fakeFacts.default_features & ~fw::kHwFeatTermination);
+    {
+        ct::DeviceHardware hw;
+        CHECK(readHardwareFromDevice(&hw));
+        CHECK(hw.boardRevSource == ct::HW_REV_SOURCE_OTP);
+        CHECK(hw.boardRevisionText() == QStringLiteral("2.00"));
+        CHECK(!hw.hasFeature(ct::HW_FEAT_TERMINATION));
     }
     // ---- a descriptor promising hardware this firmware does not drive: the
     // bit stays clear, and so does the size behind it
@@ -10287,26 +10321,27 @@ static void testHardwareReport(const SerialProtoCallbacks *restore)
         CHECK(hw.hasFeature(ct::HW_FEAT_TERMINATION));
     }
     // ---- descriptors that must NOT be believed, each reading as "none": the
-    // family's default revision comes back, and termination stays off
+    // family's default revision comes back, and termination stays on (each one
+    // below would turn it off)
     const auto defaultsStand = []() {
         ct::DeviceHardware hw;
         return readHardwareFromDevice(&hw) && hw.boardRevSource == ct::HW_REV_SOURCE_DEFAULT
                && hw.boardRevisionText() == QStringLiteral("2.00")
-               && !hw.hasFeature(ct::HW_FEAT_TERMINATION);
+               && hw.hasFeature(ct::HW_FEAT_TERMINATION);
     };
     factsForCanTriple2();
-    burnDescriptor(fw::kHwFamilyCanTriple, 1, 5, fw::kHwFeatTermination); // another board's
+    burnDescriptor(fw::kHwFamilyCanTriple, 1, 5, 0); // another board's
     CHECK(defaultsStand());
     factsForCanTriple2();
-    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, fw::kHwFeatTermination);
+    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, 0);
     g_fakeFacts.descriptor[9] ^= 0x01; // a bit that did not take
     CHECK(defaultsStand());
     factsForCanTriple2();
-    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, fw::kHwFeatTermination);
+    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, 0);
     std::memset(g_fakeFacts.descriptor + 8, 0xFF, 8); // second double-word never burned
     CHECK(defaultsStand());
     factsForCanTriple2();
-    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, fw::kHwFeatTermination);
+    burnDescriptor(fw::kHwFamilyCanTriple2, 2, 1, 0);
     g_fakeFacts.descriptor_read = false; // the read raised an ECC fault
     CHECK(defaultsStand());
     // ---- a 1.x image on a 100-pin part: the silicon says it is on the wrong
@@ -10937,12 +10972,17 @@ int main(int argc, char *argv[])
         CHECK(ct::CMD_READ_DEVICE_CHANNELS_EXT == fw::kCmdReadDeviceChannelsExt);
         CHECK(ct::CMD_WRITE_DEVICE_CHANNELS_EXT == 0x55);
         CHECK(ct::CMD_READ_DEVICE_CHANNELS_EXT == 0x56);
-        static_assert(sizeof(ct::DeviceChannelsExtConfig) == sizeof(::DeviceChannelsExtConfig),
-                      "GUI and firmware extended device-channel records differ in size");
+        // The list grows: the Manager's is the CAN Triple 2.0's from 2.1.0 (its
+        // vehicle-sleep channels after the supply's), and this frozen 1.x
+        // firmware's is a PREFIX of it — it drops the entries it does not know
+        // on a write (below), and a Get keeps a shorter reply as a prefix.
+        static_assert(sizeof(ct::DeviceChannelsExtConfig) >= sizeof(::DeviceChannelsExtConfig),
+                      "the GUI's extended device-channel record must hold the firmware's");
         CHECK(ct::DEVCH_EXT_BASE == DEVCH_EXT_BASE);
         CHECK(ct::DEVCH_TX_DROPPED_BASE == DEVCH_TX_DROPPED_BASE);
-        CHECK(ct::DEVCH_EXT_END == DEVCH_EXT_END);
-        CHECK(ct::DEVCH_EXT_COUNT == DEVCH_EXT_COUNT);
+        CHECK(ct::DEVCH_SUPPLY == DEVCH_SUPPLY && ct::DEVCH_USB_SUPPLY == DEVCH_USB_SUPPLY);
+        CHECK(ct::DEVCH_ASLEEP == DEVCH_EXT_END); // the first id the 1.x does not have
+        CHECK(ct::DEVCH_EXT_COUNT >= DEVCH_EXT_COUNT);
         // And on the protocol version itself: the GUI advertises what it speaks,
         // so a table added to one side without bumping both would go unnoticed.
         CHECK(ct::PROTOCOL_VERSION_CURRENT == fw::kProtocolVersion);
@@ -11763,7 +11803,9 @@ int main(int argc, char *argv[])
         cc.baud_rate = 500000;
         cc.data_baud_rate = 2000000;
         cc.termination = 1;
-        const QByteArray payload(reinterpret_cast<const char *>(&cc), sizeof(cc));
+        // The CAN Triple's 11 bytes; the Manager's struct is the superset that
+        // a CAN Triple 2.0 from 2.1.0 takes (idle_ms, 13).
+        const QByteArray payload(reinterpret_cast<const char *>(&cc), ct::CONTROL_CAN_V1_BYTES);
         CHECK(payload.size() == 11);
         g_lastControl = ControlCanPayload{};
         CHECK(expectAck(ct::CMD_CONTROL_CAN, payload));
@@ -12096,9 +12138,10 @@ int main(int argc, char *argv[])
         const ct::MappingResult cm = ct::mapToDevice(ccfg);
         CHECK(cm.ok());
         CHECK(cm.tables.messages.size() == 1);
-        // Two from the document, then the device channels every Send carries.
-        // They are allocated last, so the two below keep indices 0 and 1.
-        CHECK(cm.tables.signalConfigs.size() == 2 + ct::DEVCH_TOTAL);
+        // Two from the document, then the device channels every Send carries:
+        // the CAN Triple's, every id before the supply block. They are
+        // allocated last, so the two below keep indices 0 and 1.
+        CHECK(cm.tables.signalConfigs.size() == 2 + ct::DEVCH_SUPPLY);
 
         CHECK(expectAck(ct::CMD_CLEAR_CONFIG, {}));
         CHECK(sendTable(ct::CMD_WRITE_MSG_CFG, cm.tables.messages, ct::WRITE_CHUNK_MESSAGES));
@@ -12197,11 +12240,11 @@ int main(int argc, char *argv[])
             t1.xSites.append(k * 10);
             t1.outputs.append(k * 100);
         }
-        tcfg.table2x16Rows.append(t1);
+        tcfg.tables.append(ct::LookupTable::fromTable2x16(t1));
         ct::Table2x16Row t2 = t1; // discrete-centered, same sites/outputs
         t2.outputChannel = QStringLiteral("Out2");
         t2.xInterp = false;
-        tcfg.table2x16Rows.append(t2);
+        tcfg.tables.append(ct::LookupTable::fromTable2x16(t2));
 
         const ct::MappingResult tm = ct::mapToDevice(tcfg);
         CHECK(tm.ok());
@@ -12299,7 +12342,7 @@ int main(int argc, char *argv[])
             pt.xSites.append(k * 10);
             pt.outputs.append(k * 100);
         }
-        pcfg.table2x16Rows.append(pt);
+        pcfg.tables.append(ct::LookupTable::fromTable2x16(pt));
 
         const ct::MappingResult pm = ct::mapToDevice(pcfg);
         CHECK(pm.ok());

@@ -28,6 +28,7 @@
 #include <QHash>
 #include <QList>
 #include <QString>
+#include <QStringList>
 
 namespace ct {
 
@@ -58,6 +59,11 @@ struct ScriptListing {
     int imageBytes = 0;
     bool hasTickEntry = false; // false when the image implements no on_tick
     int entryTick = 0;
+    // Bytecode version 2's links (script_vm.h, FRAMES), one line each, in the
+    // operands' L0, L1… numbering: "L0  buffer of message 3 (Keypad Status),
+    // 8 frames of 8 bytes". Empty for a version-1 image.
+    int version = 1;
+    QStringList links;
 };
 
 // Decode `image` — a ScriptHeader followed by code_bytes of bytecode, exactly
@@ -67,8 +73,13 @@ struct ScriptListing {
 // it, and is used only to annotate LOADSIG/STORESIG. The numeric slot is always
 // shown as well, because the image carries the number and nothing else: a
 // document edited since the Get may name a slot something the device does not.
+// `messageNames` does the same for the message rows a version-2 image links,
+// and `tableNames` for the lookup-table rows a version-3 image reads (by the
+// channel each writes).
 ScriptListing disassembleScriptImage(const QByteArray &image,
-                                     const QHash<quint16, QString> &channelNames = {});
+                                     const QHash<quint16, QString> &channelNames = {},
+                                     const QHash<quint16, QString> &messageNames = {},
+                                     const QHash<quint16, QString> &tableNames = {});
 
 // One line describing the whole image: instructions against the device's
 // ceiling, state registers, size, and where on_tick starts. Separate from the

@@ -7,6 +7,7 @@
 
 #include "../protocol/wire_structs.h"
 #include "configuration.h"
+#include "lookup_table.h"
 
 namespace ct {
 
@@ -121,18 +122,49 @@ QString crc8Detail(const CommsSection &s)
                          + (e.lsbFirst ? QStringLiteral(" LSB first") : QString());
         else if (e.type == CommsSection::CrcElement::DataRun)
             elems << QStringLiteral("Bytes %1 to %2").arg(e.value).arg(e.last);
+        else if (e.type == CommsSection::CrcElement::Length)
+            elems << QStringLiteral("length");
+        else if (e.type == CommsSection::CrcElement::DataId)
+            elems << QStringLiteral("Data ID (counter in byte %1 %2)")
+                         .arg(e.value)
+                         .arg(e.highNibble ? QStringLiteral("high nibble")
+                                           : QStringLiteral("low nibble"));
         else
             elems << hex(e.value);
     }
-    QString d = QStringLiteral("CRC8 into byte %1: poly %2, init %3, xor %4")
-                    .arg(s.crcByteLocation)
-                    .arg(hex(s.crcPolynomial), hex(s.crcInitValue), hex(s.crcFinalXor));
-    if (s.crcRefIn)
+    // The checksum rule (2.1.0): the algorithm and width where they are not the
+    // CRC-8 every rule before was, and where in the byte it starts.
+    const bool crc = s.crcAlgorithm == CHKALGO_CRC;
+    const int width = crc ? (s.crcWidth > 8 ? 16 : 8) : s.crcWidth;
+    const QString what = crc ? QStringLiteral("CRC%1").arg(width)
+                             : QStringLiteral("%1-bit %2")
+                                   .arg(width)
+                                   .arg(s.crcAlgorithm == CHKALGO_SUM ? QStringLiteral("sum")
+                                                                      : QStringLiteral("XOR"));
+    QString d = s.crcBitOffset == 0 ? QStringLiteral("%1 into byte %2").arg(what).arg(s.crcByteLocation)
+                                    : QStringLiteral("%1 from byte %2 bit %3")
+                                          .arg(what)
+                                          .arg(s.crcByteLocation)
+                                          .arg(s.crcBitOffset);
+    d += crc ? QStringLiteral(": poly %1, init %2, xor %3")
+                   .arg(hex(s.crcPolynomial), hex(s.crcInitValue), hex(s.crcFinalXor))
+             : QStringLiteral(": start %1, xor %2").arg(hex(s.crcInitValue), hex(s.crcFinalXor));
+    if (s.crcRefIn && crc)
         d += QStringLiteral(", ref in");
-    if (s.crcRefOut)
+    if (s.crcRefOut && crc)
         d += QStringLiteral(", ref out");
+    if (!crc && s.crcNibbles)
+        d += QStringLiteral(", of nibbles");
+    if (!crc && s.crcNegate)
+        d += QStringLiteral(", negated");
     if (!elems.isEmpty())
         d += QStringLiteral(", over ") + elems.join(QStringLiteral(" + "));
+    if (!s.crcDataIds.isEmpty()) {
+        QStringList ids;
+        for (const int id : s.crcDataIds)
+            ids << QString::number(id, 16).toUpper().rightJustified(2, QLatin1Char('0'));
+        d += QStringLiteral(", Data IDs %1").arg(ids.join(QLatin1Char(' ')));
+    }
     return d;
 }
 
@@ -197,7 +229,9 @@ QString sectionDetail(const CommsSection &s, int busIndex, bool revealed)
                  .arg(s.messageLengthBytes);
     parts << alignmentName(s.alignment);
     if (s.isTransmit() || s.isUds()) {
-        if (s.transmitPeriodMs > 0)
+        if (s.isDiagAnswer()) {
+            // never on a period: when asked (below)
+        } else if (s.transmitPeriodMs > 0)
             parts << QStringLiteral("every %1 ms").arg(s.transmitPeriodMs);
         else
             parts << QStringLiteral("%1 Hz").arg(s.transmitRateHz);
@@ -209,13 +243,81 @@ QString sectionDetail(const CommsSection &s, int busIndex, bool revealed)
         // and every line in this report would otherwise carry a word that says
         // "normal". A trigger is the exception worth a reader's attention, so it
         // names itself and the condition it waits on.
-        if (!s.cyclic)
+        using Mode = CommsSection::TxMode;
+        if (s.txMode == Mode::OnChange)
+            parts << (s.txHeartbeat ? QStringLiteral("on change (heartbeat as above)")
+                                    : QStringLiteral("on change, no heartbeat"))
+                         + (s.txGapMs > 0 ? QStringLiteral(", gap %1 ms").arg(s.txGapMs)
+                                          : QString());
+        else if (s.txMode == Mode::OnEvent)
+            parts << QStringLiteral("on %1 becoming true: %2 frame(s) %3 ms apart")
+                         .arg(s.transmitCondition.isEmpty() ? QStringLiteral("(none)")
+                                                            : s.transmitCondition)
+                         .arg(s.txRepeats)
+                         .arg(s.txGapMs);
+        else if (s.txMode == Mode::OnReceipt)
+            parts << QStringLiteral("on receipt of CAN %1 %2%3%4")
+                         .arg(s.txSourceBus)
+                         .arg(s.txSourceMessage.isEmpty() ? QStringLiteral("(none)")
+                                                          : s.txSourceMessage)
+                         .arg(s.txKeepLength ? QStringLiteral(", its length kept") : QString())
+                         .arg(s.txGapMs > 0 ? QStringLiteral(", gap %1 ms").arg(s.txGapMs)
+                                            : QString());
+        else if (s.txMode == Mode::OnRequest) {
+            // A diagnostic answer (2.1.0): the request, its addresses, and the
+            // answer's fixed bytes before its channels.
+            const auto hexBytes = [](const QByteArray &b) {
+                return b.isEmpty() ? QStringLiteral("(none)")
+                                   : QString::fromLatin1(b.toHex(' ')).toUpper();
+            };
+            parts << QStringLiteral("answers %1 on 0x%2%3 with %4%5%6")
+                         .arg(hexBytes(s.diagRequest))
+                         .arg(QString::number(s.diagRequestAddress, 16).toUpper())
+                         .arg(s.diagFunctional
+                                  ? QStringLiteral(" and 0x%1")
+                                        .arg(QString::number(s.diagFunctionalAddress, 16).toUpper())
+                                  : QString())
+                         .arg(hexBytes(s.diagFixed))
+                         .arg(s.messageLengthBytes > 0
+                                  ? QStringLiteral(" + %1 bytes of channels").arg(s.messageLengthBytes)
+                                  : QString())
+                         .arg(s.diagCountChannel.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral(", counted -> %1").arg(s.diagCountChannel));
+        } else if (s.scriptSent)
+            parts << QStringLiteral("sent by the device script");
+        else if (!s.cyclic)
             parts << QStringLiteral("triggered on %1")
                          .arg(s.transmitCondition.isEmpty() ? QStringLiteral("(none)")
                                                             : s.transmitCondition);
+        // An alive counter (2.1.0).
+        if (s.counterEnabled && s.isTransmit())
+            parts << QStringLiteral("alive counter %1 bits at bit %2, %3..%4 step %5%6")
+                         .arg(s.counterBits)
+                         .arg(s.counterStartBit)
+                         .arg(s.counterMin)
+                         .arg(s.counterMax)
+                         .arg(s.counterStep)
+                         .arg(s.counterChannel.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral(" -> %1").arg(s.counterChannel));
+        // A UDS request's channels over its bytes (2.1.0).
+        if (s.isUds() && !s.udsRequestRows.isEmpty()) {
+            QStringList over;
+            for (const CommsChannelRow &r : s.udsRequestRows)
+                over << QStringLiteral("%1 at bit %2").arg(r.channelName).arg(r.startBit);
+            parts << QStringLiteral("request carries %1").arg(over.join(QStringLiteral(", ")));
+        }
     } else {
         if (s.defaultValueOnTimeout && s.receiveTimeoutMs > 0)
             parts << QStringLiteral("timeout %1 ms -> defaults").arg(s.receiveTimeoutMs);
+        // A received identifier's mask (2.1.0).
+        if (s.rxMasked)
+            parts << QStringLiteral("any ID matching under mask 0x%1%2")
+                         .arg(QString::number(s.rxIdMask, 16).toUpper())
+                         .arg(s.rxIdChannel.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral(" -> %1").arg(s.rxIdChannel));
         if (s.routeEnable) {
             QStringList dests;
             for (int t = 0; t < 3; ++t)
@@ -268,6 +370,20 @@ QString mathHeadline(const MathRow &m)
     case MATH_OP_LERP:   return QStringLiteral("%1 = lerp(%2, %3, %4)").arg(m.destChannel, a, b, c);
     case MATH_OP_SELECT: return QStringLiteral("%1 = %2 ? %3 : %4").arg(m.destChannel, a, b, c);
     case MATH_OP_WRAP:   return QStringLiteral("%1 = wrap(%2 into %3..%4)").arg(m.destChannel, a, b, c);
+    case MATH_OP_EMA:
+        return QStringLiteral("%1 = ema(%2, time constant %3%4)")
+            .arg(m.destChannel, a, b, m.bIsChannel ? QString() : QStringLiteral(" s"));
+    case MATH_OP_RATE:
+        return QStringLiteral("%1 = rate(%2 per second, smoothed %3%4)")
+            .arg(m.destChannel, a, b, m.bIsChannel ? QString() : QStringLiteral(" s"));
+    case MATH_OP_SLEW:
+        return QStringLiteral("%1 = slew(%2 at %3 a second)").arg(m.destChannel, a, b);
+    case MATH_OP_HOLD:
+        return QStringLiteral("%1 = hold(%2 while %3 > 0)").arg(m.destChannel, a, b);
+    case MATH_OP_MAXHOLD:
+        return QStringLiteral("%1 = highest %2 since %3 > 0").arg(m.destChannel, a, b);
+    case MATH_OP_MINHOLD:
+        return QStringLiteral("%1 = lowest %2 since %3 > 0").arg(m.destChannel, a, b);
     }
     return QStringLiteral("%1 = f(%2, %3)").arg(m.destChannel, a, b);
 }
@@ -435,6 +551,9 @@ ReportBuilder buildReport(const Configuration &config)
         }
         detail += bus.termination ? QStringLiteral(", termination ON")
                                   : QStringLiteral(", termination off");
+        if (bus.sleepIdleMs > 0) // vehicle sleep (2.1.0)
+            detail += QStringLiteral(", watched for sleep: %1 s quiet")
+                          .arg(QString::number(bus.sleepIdleMs / 1000.0, 'g', 4));
         r.twoCol(0, QStringLiteral("CAN %1").arg(b + 1), detail);
     }
     r.line();
@@ -557,9 +676,8 @@ ReportBuilder buildReport(const Configuration &config)
     r.subhead(QStringLiteral("Calculations"));
     const bool anyCalc = !config.mathRows.isEmpty() || !config.conditionRows.isEmpty()
         || !config.counterRows.isEmpty() || !config.timerRows.isEmpty()
-        || !config.integratorRows.isEmpty()
-        || !config.constantRows.isEmpty() || !config.table2x16Rows.isEmpty()
-        || !config.table8x8Rows.isEmpty();
+        || !config.integratorRows.isEmpty() || !config.pidRows.isEmpty()
+        || !config.constantRows.isEmpty() || !config.tables.isEmpty();
     if (!anyCalc)
         r.line(QStringLiteral("  %1").arg(noneMarker()));
 
@@ -762,6 +880,48 @@ ReportBuilder buildReport(const Configuration &config)
         }
         r.line();
     }
+    if (!config.pidRows.isEmpty()) {
+        r.subhead(QStringLiteral("  PID Controllers"));
+        for (int i = 0; i < config.pidRows.size(); ++i) {
+            const PidRow &p = config.pidRows[i];
+            // A value, or the channel it is read from.
+            const auto term = [&](bool isChannel, const QString &channel, double value) {
+                return isChannel ? channel : num(value);
+            };
+            QString detail = QStringLiteral("%1 follows %2; Kp %3, Ki %4/s, Kd %5 s")
+                                 .arg(p.measureChannel,
+                                      term(p.setpointIsChannel, p.setpointChannel, p.setpointValue),
+                                      term(p.kpIsChannel, p.kpChannel, p.kp),
+                                      term(p.kiIsChannel, p.kiChannel, p.ki),
+                                      term(p.kdIsChannel, p.kdChannel, p.kd));
+            detail += p.outMax > p.outMin
+                          ? QStringLiteral(", output %1..%2").arg(num(p.outMin), num(p.outMax))
+                          : QStringLiteral(", output unlimited");
+            if (p.iMax > p.iMin)
+                detail += QStringLiteral(", integral %1..%2").arg(num(p.iMin), num(p.iMax));
+            if (p.derivativeFilter > 0.0)
+                detail += QStringLiteral(", derivative smoothed over %1 s").arg(num(p.derivativeFilter));
+            if (p.derivativeOnError)
+                detail += QStringLiteral(", derivative of the error");
+            if (p.deadband > 0.0)
+                detail += QStringLiteral(", deadband %1").arg(num(p.deadband));
+            r.subhead(QStringLiteral("    (%1) %2 - PID controller (%3)%4")
+                          .arg(i + 1)
+                          .arg(p.outputChannel, detail, inactiveTag(p.active)));
+            usesGenerates({{p.measureChannel, QStringLiteral("measured")},
+                           {p.setpointIsChannel ? p.setpointChannel : QString(),
+                            QStringLiteral("setpoint")},
+                           {p.kpIsChannel ? p.kpChannel : QString(), QStringLiteral("Kp")},
+                           {p.kiIsChannel ? p.kiChannel : QString(), QStringLiteral("Ki")},
+                           {p.kdIsChannel ? p.kdChannel : QString(), QStringLiteral("Kd")},
+                           {p.feedForwardChannel, QStringLiteral("feed-forward")},
+                           {p.enableChannel, QStringLiteral("enable input")},
+                           {p.trackChannel, QStringLiteral("output while disabled")},
+                           {p.resetChannel, QStringLiteral("integral reset input")}},
+                          {{p.outputChannel, QStringLiteral("controller output")}});
+        }
+        r.line();
+    }
     if (!config.constantRows.isEmpty()) {
         r.subhead(QStringLiteral("  Constants"));
         r.tableHead(8, QStringLiteral("Generates Channels"), QStringLiteral("From"));
@@ -777,23 +937,37 @@ ReportBuilder buildReport(const Configuration &config)
         r.line();
     }
 
-    if (!config.table2x16Rows.isEmpty() || !config.table8x8Rows.isEmpty()) {
+    if (!config.tables.isEmpty()) {
         r.subhead(QStringLiteral("  Tables"));
         r.tableHead(8, QStringLiteral("Generates Channels"), QStringLiteral("Lookup"));
-        const auto axisMode = [](bool interp) {
-            return interp ? QStringLiteral("interp") : QStringLiteral("discrete");
+        // "X Engine Speed (u16, interp)": the axis's channel, the type its
+        // sites are kept in, and how it looks up.
+        const auto axisText = [&config](const QString &name, const TableAxis &a) {
+            const TableNumberType type = resolveAxisType(config, a);
+            const QString kept = type.dataType == QLatin1String("float") || type.decimalPlaces == 0
+                                     ? type.dataType
+                                     : QStringLiteral("%1, %2 dp").arg(type.dataType).arg(type.decimalPlaces);
+            return QStringLiteral("%1 %2 (%3%4, %5)")
+                .arg(name, a.channel, kept,
+                     a.channelType ? QStringLiteral(" default") : QString(),
+                     a.interp ? QStringLiteral("interp") : QStringLiteral("discrete"));
         };
-        for (const Table2x16Row &t : config.table2x16Rows) {
-            QString detail = QStringLiteral("2x16 lookup: %1 (%2)")
-                                 .arg(t.xChannel, axisMode(t.xInterp));
-            if (!t.active)
-                detail += QStringLiteral("  [inactive]");
-            r.twoCol(8, t.outputChannel, detail);
-        }
-        for (const Table8x8Row &t : config.table8x8Rows) {
-            QString detail = QStringLiteral("8x8 lookup: X %1 (%2), Y %3 (%4)")
-                                 .arg(t.xChannel, axisMode(t.xInterp), t.yChannel,
-                                      axisMode(t.yInterp));
+        for (const LookupTable &t : config.tables) {
+            QString detail = t.hasZ()   ? QStringLiteral("3-axis %1 x %2 x %3: %4, %5, %6")
+                                              .arg(t.xCount())
+                                              .arg(t.yCount())
+                                              .arg(t.zCount())
+                                              .arg(axisText(QStringLiteral("X"), t.x),
+                                                   axisText(QStringLiteral("Y"), t.y),
+                                                   axisText(QStringLiteral("Z"), t.z))
+                             : t.hasY() ? QStringLiteral("2-axis %1 x %2: %3, %4")
+                                              .arg(t.xCount())
+                                              .arg(t.yCount())
+                                              .arg(axisText(QStringLiteral("X"), t.x),
+                                                   axisText(QStringLiteral("Y"), t.y))
+                                        : QStringLiteral("1-axis %1: %2")
+                                              .arg(t.xCount())
+                                              .arg(axisText(QStringLiteral("X"), t.x));
             if (!t.active)
                 detail += QStringLiteral("  [inactive]");
             r.twoCol(8, t.outputChannel, detail);
@@ -868,6 +1042,11 @@ ChannelUsage analyzeChannelUsage(const Configuration &config)
             // of every request: generated, like the CRC8 stamp's channel.
             if (s.isUds() && !s.udsResultChannel.isEmpty())
                 c.generator(s.udsResultChannel, where + QStringLiteral(" result"));
+            // Its request's channels (2.1.0) READ what they carry, as a
+            // transmit row does.
+            if (s.isUds())
+                for (const CommsChannelRow &row : s.udsRequestRows)
+                    c.user(row.channelName, where + QStringLiteral(" request"));
             if (s.isTransmit()) {
                 for (const CommsChannelRow &row : s.allRows())
                     c.user(row.channelName, where);
@@ -878,6 +1057,12 @@ ChannelUsage analyzeChannelUsage(const Configuration &config)
                 // "unused".
                 if (s.isCrc8())
                     c.generator(s.crcChannel, where + QStringLiteral(" CRC8"));
+                // So does an alive counter its value (2.1.0).
+                if (s.counterEnabled && !s.counterChannel.isEmpty())
+                    c.generator(s.counterChannel, where + QStringLiteral(" alive counter"));
+                // And a diagnostic answer its count of answers.
+                if (s.isDiagAnswer() && !s.diagCountChannel.isEmpty())
+                    c.generator(s.diagCountChannel, where + QStringLiteral(" answers"));
             } else if (s.compound) {
                 // Compound sections carry channels only inside identifiers; any
                 // legacy rows outside an identifier are ignored on Send (dormant).
@@ -898,6 +1083,9 @@ ChannelUsage analyzeChannelUsage(const Configuration &config)
                 for (const CommsChannelRow &row : s.rows)
                     c.generator(row.channelName, where);
             }
+            // A masked receive tells a channel the identifier it matched (2.1.0).
+            if (s.isReceive() && s.rxMasked && !s.rxIdChannel.isEmpty())
+                c.generator(s.rxIdChannel, where + QStringLiteral(" identifier"));
         }
     }
 
@@ -1014,6 +1202,19 @@ ChannelUsage analyzeChannelUsage(const Configuration &config)
             c.user(g.resetChannel, where + QStringLiteral(" reset"));
         c.generator(g.outputChannel, where);
     }
+    for (int i = 0; i < config.pidRows.size(); ++i) {
+        const PidRow &p = config.pidRows[i];
+        const QString where = QStringLiteral("PID Controller %1").arg(i + 1);
+        if (!p.active) {
+            for (const QString &n : p.inputChannels())
+                c.dormantRef(n);
+            c.dormantRef(p.outputChannel);
+            continue;
+        }
+        for (const QString &n : p.inputChannels())
+            c.user(n, where);
+        c.generator(p.outputChannel, where);
+    }
     for (int i = 0; i < config.constantRows.size(); ++i) {
         const ConstantRow &k = config.constantRows[i];
         if (!k.active) {
@@ -1022,33 +1223,26 @@ ChannelUsage analyzeChannelUsage(const Configuration &config)
         }
         c.generator(k.name, QStringLiteral("Constant %1").arg(i + 1));
     }
-    for (int i = 0; i < config.table2x16Rows.size(); ++i) {
-        const Table2x16Row &t = config.table2x16Rows[i];
-        const QString where = QStringLiteral("Table 2x16 %1").arg(i + 1);
+    for (int i = 0; i < config.tables.size(); ++i) {
+        const LookupTable &t = config.tables[i];
+        const QString where = QStringLiteral("Table %1").arg(i + 1);
         // An inactive OR empty table generates nothing on the device (the mapper
         // skips empty tables) — treat its channels as dormant references.
-        if (!t.active || t.xSites.isEmpty()) {
-            c.dormantRef(t.xChannel);
+        if (!t.active || t.cellCount() == 0) {
+            c.dormantRef(t.x.channel);
+            if (t.hasY())
+                c.dormantRef(t.y.channel);
+            if (t.hasZ())
+                c.dormantRef(t.z.channel);
             c.dormantRef(t.outputChannel);
             continue;
         }
-        if (!t.xChannel.isEmpty())
-            c.user(t.xChannel, where + QStringLiteral(" axis"));
-        c.generator(t.outputChannel, where);
-    }
-    for (int i = 0; i < config.table8x8Rows.size(); ++i) {
-        const Table8x8Row &t = config.table8x8Rows[i];
-        const QString where = QStringLiteral("Table 8x8 %1").arg(i + 1);
-        if (!t.active || t.xSites.isEmpty() || t.ySites.isEmpty()) {
-            c.dormantRef(t.xChannel);
-            c.dormantRef(t.yChannel);
-            c.dormantRef(t.outputChannel);
-            continue;
-        }
-        if (!t.xChannel.isEmpty())
-            c.user(t.xChannel, where + QStringLiteral(" X axis"));
-        if (!t.yChannel.isEmpty())
-            c.user(t.yChannel, where + QStringLiteral(" Y axis"));
+        if (!t.x.channel.isEmpty())
+            c.user(t.x.channel, where + QStringLiteral(" X axis"));
+        if (t.hasY() && !t.y.channel.isEmpty())
+            c.user(t.y.channel, where + QStringLiteral(" Y axis"));
+        if (t.hasZ() && !t.z.channel.isEmpty())
+            c.user(t.z.channel, where + QStringLiteral(" Z axis"));
         c.generator(t.outputChannel, where);
     }
 

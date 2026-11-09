@@ -37,7 +37,7 @@ static uint32_t build(const ScriptInstr *code, uint32_t ninstr)
     h.entry_tick = 0;
     h.entry_rx = SCRIPT_NO_ENTRY;
     h.entry_tx = SCRIPT_NO_ENTRY;
-    h.reserved = 0;
+    h.links = 0;
     std::memcpy(buf, &h, sizeof(h));
     std::memcpy(buf + sizeof(h), code, h.code_bytes);
     ((ScriptHeader *)buf)->code_crc32 = script_crc32(buf + sizeof(h), h.code_bytes);
@@ -48,8 +48,8 @@ static const char *name(uint8_t rc)
 {
     static const char *n[] = { "OK", "MAGIC", "VERSION", "SIZE", "CRC", "STATE_COUNT",
         "OPCODE", "REGISTER", "SIGNAL", "STATE_INDEX", "JUMP", "ENTRY", "NO_HALT",
-        "VERSION_OLD", "NONFINITE", "RESERVED" };
-    return rc <= SCRIPT_ERR_RESERVED ? n[rc] : "?";
+        "VERSION_OLD", "NONFINITE", "RESERVED", "LINK", "FIELD", "POOL" };
+    return rc <= SCRIPT_ERR_POOL ? n[rc] : "?";
 }
 
 static void expect(const char *label, uint8_t got, uint8_t want)
@@ -129,9 +129,23 @@ int main()
       total = build(c, 6);
       expect("jump out of range", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_JUMP); }
 
-    { ScriptInstr c[5]; std::memcpy(c, code, sizeof(code)); c[2].op = 0x40; // phase-3
+    // A frame opcode is version 2's: in a version-1 image it is no opcode at all.
+    { ScriptInstr c[5]; std::memcpy(c, code, sizeof(code)); c[2].op = 0x40; // RXCOUNT
+      total = build(c, 5); h->version = 1;
+      expect("frame opcode in a v1 image", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_OPCODE); }
+    // TABLE is version 3's: in a version-2 image it is no opcode, in a
+    // version-3 one a table read.
+    { ScriptInstr c[5]; std::memcpy(c, code, sizeof(code));
+      c[2].op = SCRIPT_OP_TABLE; c[2].dst = c[2].a = c[2].b = 0; c[2].imm = 0;
+      total = build(c, 5); h->version = SCRIPT_VERSION_FRAMES;
+      expect("TABLE in a v2 image", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_OPCODE);
+      total = build(c, 5); h->version = SCRIPT_VERSION_TABLES;
+      expect("TABLE in a v3 image", script_verify(buf, total, MAX_SIG), SCRIPT_OK); }
+    // Past the frame opcodes and TABLE, nothing is one in any version.
+    { ScriptInstr c[5]; std::memcpy(c, code, sizeof(code));
+      c[2].op = 0x4C; c[2].dst = c[2].a = c[2].b = 0; c[2].imm = 0;
       total = build(c, 5);
-      expect("phase-3 opcode rejected", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_OPCODE); }
+      expect("opcode past the frame ops", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_OPCODE); }
 
     build(code, 5); h->entry_tick = 999;
     expect("entry out of range", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_ENTRY);
@@ -154,8 +168,14 @@ int main()
 
     build(code, 5); h->entry_rx = 0;
     expect("entry_rx not NO_ENTRY", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_RESERVED);
-    build(code, 5); h->reserved = 0xDEADBEEF;
-    expect("reserved not zero", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_RESERVED);
+    // The word after the entries was reserved in version 1 and still is there;
+    // version 2 counts its frame links in it, at most SCRIPT_MAX_LINKS.
+    build(code, 5); h->version = 1; h->links = 0xDEADBEEF;
+    expect("v1 reserved not zero", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_RESERVED);
+    build(code, 5); h->version = 2; h->links = 0xDEADBEEF;
+    expect("v2 links past the limit", script_verify(buf, total, MAX_SIG), SCRIPT_ERR_LINK);
+    build(code, 5); h->version = 1;
+    expect("v1 without links", script_verify(buf, total, MAX_SIG), SCRIPT_OK);
 
     std::memset(buf, 0xFF, sizeof(buf));
     expect("erased flash", script_verify(buf, 512, MAX_SIG), SCRIPT_ERR_MAGIC);

@@ -20,17 +20,7 @@ namespace {
 
 QVector<ControlCanPayload> busSetupsFor(const Configuration &config)
 {
-    QVector<ControlCanPayload> setups;
-    for (int i = 0; i < 3; ++i) {
-        ControlCanPayload setup{};
-        setup.bus_idx = quint8(i + 1);
-        setup.mode = config.bus[i].enabled ? 1 : 0;
-        setup.baud_rate = busRateHz(config.bus[i].rateKbps);
-        setup.data_baud_rate = busRateHz(config.bus[i].dataRateKbps);
-        setup.termination = config.bus[i].termination ? 1 : 0;
-        setups.append(setup);
-    }
-    return setups;
+    return busSetupsOf(config.bus);
 }
 
 // The access-password writes a package applies, as frames. Ahead of the
@@ -216,7 +206,7 @@ PackageBuildResult buildSecurePackage(const PackageBuildRequest &request)
     written.signalRecordsHigh = labelsApart && mapped.tables.capacity.selector32();
     written.receivedSelectors32 = receivedSelectors32;
     written.references = written.needsPlan ? planReferences(mapped.tables) : -1;
-    written.udsBytes = planUdsBytes(mapped.tables);
+    written.udsBytes = planBufferBytes(mapped.tables); // and the script's frame buffers
     // What it writes beside the names (phase 4, step 3b).
     if (labelsApart)
         written.labelFlags =

@@ -82,10 +82,11 @@ names it as such.</li>
 touched — cancelling leaves whatever you had open exactly as it was.</p>
 
 <p class="note">Files saved by earlier versions open normally. Where a feature
-has changed shape the file is migrated as it loads: a <b>4x4 lookup table</b>
-from an older configuration becomes an <a href="tables.html">8x8</a> with its
-sites, cells and interpolation modes intact, occupying the top-left of the wider
-grid, and a <b>User Condition</b> written before conditions had modes becomes a
+has changed shape the file is migrated as it loads: a <b>2x16</b>, <b>8x8</b> or
+<b>4x4 lookup table</b> from an older configuration becomes a 1-axis or 2-axis
+<a href="tables.html">lookup table</a> with its sites, values and interpolation
+modes intact, each axis on its channel's own type where every site fits it, and
+a <b>User Condition</b> written before conditions had modes becomes a
 <a href="conditions.html#migration">Set/Reset</a> whose Reset expression is
 generated as the logical inverse of its Set — which behaves identically to the
 plain level it replaces, though it does mean opening one and finding a Reset
@@ -220,16 +221,39 @@ variant that wrote it: moving a unit between variants clears its
 configuration like a format change does, and the Update Firmware dialog says
 so beforehand.</p>
 
+<h3 id="product">A CAN Triple or a CAN Triple 2.0</h3>
+
+<p>Every configuration is made for one product. <b>File&nbsp;→&nbsp;New</b>
+has one item for each, <b>CAN Triple 2.0 Configuration</b> and <b>CAN Triple
+Configuration</b>, and so does the start page. The new document's target is the
+firmware installed with this Device Manager for that board; each item names
+it. <b>Ctrl+N</b> makes the kind of unit on the cable, or with none connected
+the kind made last. The status bar shows the target at a glance, for instance
+<i>CAN Triple 2.0 · firmware 2.0.11</i>; click it to open Target Firmware.</p>
+
+<p>The CAN Triple 2.0 runs features the original CAN Triple does not, and the
+editors offer them only on a target that has them: UDS requests, CRC8 over the
+whole identifier or over a run of data bytes, CRC8 rules of more than 15
+elements or over the bytes of a CAN FD frame past the eighth, CAN FD data at 4,
+5 or 8&nbsp;Mbit/s, CAN FD frames sent without the bit rate switch, keeping any
+channel's value across power cycles, and compound identifiers of 4 bytes.
+Elsewhere they are greyed, and hovering over one says what it needs: a CAN
+Triple 2.0, or newer CAN Triple 2.0 firmware with the version that brought it.
+Check Channels and Send Configuration still check everything.</p>
+
 <p><b>File&nbsp;→&nbsp;Target Firmware…</b> shows what the open document is
 sized against, table by table, beside what it currently uses, and lets you
 take the numbers from:</p>
 <ul>
+<li><b>a product</b> — <b>CAN Triple 2.0</b> or <b>CAN Triple</b>, as the
+firmware installed with this Device Manager, the same as File&nbsp;→&nbsp;New
+uses;</li>
 <li><b>the connected device</b> — what the unit on the cable reports;</li>
 <li><b>a firmware image</b> — the <code>.ctf</code> you are about to install,
 so a configuration can be built for a firmware before any unit runs it;</li>
 <li><b>the built-in numbers</b> — this program's defaults, which are exactly
-what every firmware before 1.0.10 holds. This is what a new document uses,
-and what a document that never chose a target uses.</li>
+what every firmware before 1.0.10 holds, and what a document that never chose
+a target uses.</li>
 </ul>
 
 <p>The target is saved with the document and restored when it is opened. It
@@ -248,8 +272,10 @@ and names, each in bytes beside what the document takes of it, in red when it
 does not fit. The figures leave out the device script, which the Send adds.</p>
 
 <p class="note">A target smaller than the document is allowed — it is how a
-configuration is brought down to a smaller firmware — but it is never silent:
-the dialog says how many rows no longer fit, and Check Channels names them.
+configuration is brought down to a smaller firmware, or from a CAN Triple 2.0
+to the original — but it is never silent: before changing, the dialog lists
+what the document uses that the new target cannot run or fit, and asks. What
+you keep stays in the configuration, and Check Channels names it.
 And a target is a sizing assumption, not a lock: before <b>Send
 Configuration</b> the program reads what the connected unit actually holds and
 refuses, by table, a configuration it cannot take — with the unit untouched —

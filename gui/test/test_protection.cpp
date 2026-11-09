@@ -83,7 +83,7 @@ static int failures = 0;
 // re-reading something this build just WROTE has to be handed this number:
 // passing a stale one re-runs the pre-14 migration and ratchets a Read Only
 // section into Hidden, which is property 2 above failing silently.
-static constexpr int kCurrentSchemaVersion = 25;
+static constexpr int kCurrentSchemaVersion = 28;
 // The last schema that spelled protection with the legacy boolean keys.
 static constexpr int kLegacySchemaVersion = 13;
 
@@ -4045,12 +4045,32 @@ void testDeviceChannelsReportAnInternalSource()
         return QStringLiteral("<no such row>");
     };
 
-    const QList<Channel> device = ChannelCatalog::deviceChannels();
+    // Every device channel the editor lists: this is a CAN Triple
+    // configuration, whose lists leave out the CAN Triple 2.0's own
+    // (Channel::canTriple2Only) altogether.
+    const QList<Channel> device = ChannelCatalog::deviceChannelsFor(false);
     CHECK(!device.isEmpty());
     for (const Channel &dc : device)
         CHECK(sourceOf(dc.name) == QStringLiteral("Internal"));
+    for (const Channel &dc : ChannelCatalog::deviceChannels())
+        if (dc.canTriple2Only)
+            CHECK(sourceOf(dc.name) == QStringLiteral("<no such row>"));
 
     CHECK(sourceOf(QStringLiteral("Orphan Pressure")) == QStringLiteral("unused"));
+
+    // Made a CAN Triple 2.0 configuration, the editor lists all of them, and
+    // each is Internal too.
+    DeviceCapacity canTriple2 = DeviceCapacity::builtIn();
+    canTriple2.labelBytes = 32; // a CAN Triple 2.0's names
+    canTriple2.reported = true;
+    cfg.setCapacity(canTriple2);
+    ChannelEditorDialog d2(&cfg);
+    tree = d2.findChild<QTreeWidget *>();
+    CHECK(tree != nullptr);
+    if (!tree)
+        return;
+    for (const Channel &dc : ChannelCatalog::deviceChannels())
+        CHECK(sourceOf(dc.name) == QStringLiteral("Internal"));
 }
 
 // THE PROTECT COMMUNICATION SEND GATE, branch by branch and in order.

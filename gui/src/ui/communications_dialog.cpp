@@ -6,8 +6,10 @@
 #include <QBrush>
 #include <QColor>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -21,6 +23,7 @@
 #include <QMessageBox>
 #include <QPalette>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QStandardItemModel>
 #include <QTabWidget>
 #include <QTreeWidget>
@@ -30,11 +33,14 @@
 
 #include "../model/channel_catalog.h"
 #include "../model/comms_template.h"
+#include "../model/dbc_export.h"
 #include "../model/dbc_import.h"
+#include "../model/target_features.h"
 #include "../model/user_paths.h"
 #include "../protocol/wire_structs.h"
 #include "color_item_delegate.h"
 #include "import_dbc_dialog.h"
+#include "obd_answers_dialog.h"
 #include "section_editor_dialog.h"
 
 namespace ct {
@@ -388,7 +394,9 @@ QWidget *CommunicationsDialog::buildBusTab(int busIndex)
 
     // Options row
     auto *optionsGroup = new QGroupBox(tr("Options"));
-    auto *optionsRow = new QHBoxLayout(optionsGroup);
+    auto *optionsColumn = new QVBoxLayout(optionsGroup);
+    auto *optionsRow = new QHBoxLayout;
+    optionsColumn->addLayout(optionsRow);
     optionsRow->addWidget(new QLabel(tr("Mode :")));
     tab.modeCombo = new QComboBox;
     tab.modeCombo->addItem(tr("CAN"), true);
@@ -465,7 +473,7 @@ QWidget *CommunicationsDialog::buildBusTab(int busIndex)
         for (int i = 0; i < tab.fdRateCombo->count(); ++i)
             if (tab.fdRateCombo->itemData(i).toInt() > 2000)
                 tab.fdRateCombo->setItemData(
-                    i, tr("Needs a CAN Triple 2.0: choose one as the target, or connect one."),
+                    i, targetLacksText(m_config->capacity(), TargetFeature::FastData),
                     Qt::ToolTipRole);
     // On a target without them, a file that says 4M or 5M (both were on this
     // menu before anything shipped with them) means "the fastest FD this
@@ -524,6 +532,35 @@ QWidget *CommunicationsDialog::buildBusTab(int busIndex)
     rateNote->setStyleSheet(QStringLiteral("color: gray;"));
     optionsRow->addWidget(rateNote);
     optionsRow->addStretch();
+    // VEHICLE SLEEP (a CAN Triple 2.0 from 2.1.0): this bus watched, and quiet
+    // once it has received nothing for this long. While every watched bus is
+    // quiet the unit sends none of its own traffic, so a parked vehicle's
+    // network is not kept awake; what arriving frames cause still goes.
+    {
+        auto *sleepRow = new QHBoxLayout;
+        sleepRow->addWidget(new QLabel(tr("Vehicle Sleep :")));
+        tab.sleepSpin = new QDoubleSpinBox;
+        tab.sleepSpin->setRange(0.0, 65.5);
+        tab.sleepSpin->setDecimals(1);
+        tab.sleepSpin->setSingleStep(0.5);
+        tab.sleepSpin->setSuffix(tr(" s quiet"));
+        tab.sleepSpin->setSpecialValueText(tr("Not watched"));
+        // No width set here: without arrows (field_widths.h) the box's own
+        // size hint holds "Not watched" and "65.5 s quiet" whole.
+        tab.sleepSpin->setValue(m_buses[busIndex].sleepIdleMs / 1000.0);
+        const bool sleep = targetHas(m_config->capacity(), TargetFeature::BusSleep);
+        tab.sleepSpin->setToolTip(
+            sleep ? tr("Watch this bus for the vehicle going to sleep: once every watched bus "
+                       "has received nothing for its time, the unit stops sending its own "
+                       "messages and UDS requests until a frame arrives on one of them. "
+                       "Relays, routing and messages sent on receipt still go, being caused "
+                       "by frames. Device Asleep and Device CANn Idle Time say what it sees.")
+                  : targetLacksText(m_config->capacity(), TargetFeature::BusSleep));
+        tab.sleepSpin->setEnabled(sleep || m_buses[busIndex].sleepIdleMs > 0);
+        sleepRow->addWidget(tab.sleepSpin);
+        sleepRow->addStretch();
+        optionsColumn->addLayout(sleepRow);
+    }
     layout->addWidget(optionsGroup);
 
     // Sections + buttons + channels
@@ -572,6 +609,23 @@ QWidget *CommunicationsDialog::buildBusTab(int busIndex)
                                 "or transmit messages"));
     connect(importButton, &QPushButton::clicked, this, [this, busIndex]() { onImportDbc(busIndex); });
     buttonColumn->addWidget(importButton);
+    auto *exportButton = new QPushButton(tr("Export DBC…"));
+    exportButton->setObjectName(QStringLiteral("exportDbcButton"));
+    exportButton->setToolTip(tr("Write this bus's messages and their channels as a .dbc file, "
+                                "for another CAN tool to decode them with"));
+    connect(exportButton, &QPushButton::clicked, this, [this, busIndex]() { onExportDbc(busIndex); });
+    buttonColumn->addWidget(exportButton);
+    // OBD-II answers (2.1.0): the unit as an ECU a scan tool reads.
+    auto *obdButton = new QPushButton(tr("OBD-II…"));
+    obdButton->setObjectName(QStringLiteral("obdAnswersButton"));
+    const bool answers = targetHas(m_config->capacity(), TargetFeature::DiagResponder);
+    obdButton->setEnabled(answers);
+    obdButton->setToolTip(answers ? tr("Answer an OBD-II scan tool as an ECU: the PIDs you give "
+                                       "channels, the VIN, no trouble codes")
+                                  : targetLacksText(m_config->capacity(),
+                                                    TargetFeature::DiagResponder));
+    connect(obdButton, &QPushButton::clicked, this, [this, busIndex]() { onObdAnswers(busIndex); });
+    buttonColumn->addWidget(obdButton);
     tab.newButton = new QPushButton(tr("New…"));
     connect(tab.newButton, &QPushButton::clicked, this, [this, busIndex]() { onNewSection(busIndex); });
     buttonColumn->addWidget(tab.newButton);
@@ -580,8 +634,9 @@ QWidget *CommunicationsDialog::buildBusTab(int busIndex)
     buttonColumn->addWidget(tab.editButton);
     // SAVE / LOAD — communications templates. They sit between Edit and the
     // reordering pair because that is where they belong by subject: Select,
-    // Import DBC, New, Edit, Save and Load are the six ways a message gets INTO
-    // this list or out of it, and Move/Remove are what you do to it afterwards.
+    // Import DBC, Export DBC, OBD-II, New, Edit, Save and Load are the eight
+    // ways a message gets INTO this list or out of it, and Move/Remove are
+    // what you do to it afterwards.
     tab.saveButton = new QPushButton(tr("Save…"));
     tab.saveButton->setObjectName(QStringLiteral("saveTemplateButton"));
     connect(tab.saveButton, &QPushButton::clicked, this,
@@ -910,6 +965,7 @@ BusConfig CommunicationsDialog::currentBusSettings(int busIndex) const
     bus.rateKbps = tab.rateCombo->currentData().toInt();
     bus.dataRateKbps = tab.fdRateCombo->currentData().toInt();
     bus.termination = tab.terminationCombo->currentData().toBool();
+    bus.sleepIdleMs = qRound(tab.sleepSpin->value() * 1000.0);
     return bus;
 }
 
@@ -1648,6 +1704,68 @@ void CommunicationsDialog::onImportDbc(int busIndex)
     updateButtons(target);
 }
 
+// The bus as this dialog holds it, unsaved edits included: what the list
+// shows is what the file describes.
+void CommunicationsDialog::onExportDbc(int busIndex)
+{
+    const DbcExport out =
+        exportDbc(m_buses[busIndex], m_config->catalog(), busIndex,
+                  tr("CAN Triple Device Manager %1").arg(QCoreApplication::applicationVersion()));
+    const QString leftOut = out.notes.isEmpty()
+                                ? QString()
+                                : tr("\n\nLeft out:\n• %1")
+                                      .arg(out.notes.join(QStringLiteral("\n• ")));
+    if (out.messages == 0) {
+        QMessageBox::information(this, tr("Export DBC"),
+                                 tr("CAN %1 has no message a .dbc file can describe.%2")
+                                     .arg(busIndex + 1)
+                                     .arg(leftOut));
+        return;
+    }
+    const QFileInfo document(m_config->filePath());
+    const QString suggested =
+        (m_config->filePath().isEmpty() ? QDir::homePath() : document.absolutePath())
+        + QLatin1Char('/')
+        + (m_config->filePath().isEmpty() ? QString() : document.completeBaseName() + QLatin1Char(' '))
+        + QStringLiteral("CAN%1.dbc").arg(busIndex + 1);
+    const QString path = QFileDialog::getSaveFileName(this, tr("Export DBC"), suggested,
+                                                      tr("DBC files (*.dbc)"));
+    if (path.isEmpty())
+        return;
+    // Latin-1, as the tools a .dbc is for read one; a character it cannot hold
+    // becomes '?'. Import DBC reads it back either way.
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(out.text.toLatin1()) < 0 || !file.commit()) {
+        QMessageBox::warning(this, tr("Export DBC"),
+                             tr("Could not write %1:\n%2").arg(path, file.errorString()));
+        return;
+    }
+    QMessageBox::information(this, tr("Export DBC"),
+                             tr("Wrote %n message(s) to %1.", nullptr, out.messages)
+                                     .arg(QFileInfo(path).fileName())
+                                 + leftOut);
+}
+
+void CommunicationsDialog::onObdAnswers(int busIndex)
+{
+    ObdAnswersDialog dlg(m_config, busIndex, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const int target = dlg.busIndex();
+    QStringList taken;
+    for (const CommsSection &s : m_buses[target].sections)
+        taken << s.name;
+    for (const CommsSection &s : dlg.answers(taken))
+        m_buses[target].sections.append(s);
+    // As an import does: every tab, for the count of device messages they share.
+    for (int i = 0; i < 3; ++i) {
+        rebuildSections(i);
+        updateButtons(i);
+    }
+    m_tabs->setCurrentIndex(target);
+    updateButtons(target);
+}
+
 void CommunicationsDialog::accept()
 {
     // THE last chokepoint before the document. Every path through this dialog —
@@ -1672,6 +1790,7 @@ void CommunicationsDialog::accept()
         m_buses[i].rateKbps = m_busTabs[i].rateCombo->currentData().toInt();
         m_buses[i].dataRateKbps = m_busTabs[i].fdRateCombo->currentData().toInt();
         m_buses[i].termination = m_busTabs[i].terminationCombo->currentData().toBool();
+        m_buses[i].sleepIdleMs = qRound(m_busTabs[i].sleepSpin->value() * 1000.0);
         if (m_buses[i].toJson() == m_config->bus[i].toJson())
             continue;
         // The bus's own settings (mode, rate, FD, termination) are not sections
@@ -1688,6 +1807,7 @@ void CommunicationsDialog::accept()
         m_config->bus[i].rateKbps = m_buses[i].rateKbps;
         m_config->bus[i].dataRateKbps = m_buses[i].dataRateKbps;
         m_config->bus[i].termination = m_buses[i].termination;
+        m_config->bus[i].sleepIdleMs = m_buses[i].sleepIdleMs;
         changed = true;
     }
     // applyBusSections has already called setDirty() for every bus it accepted;

@@ -107,6 +107,7 @@ private:
     bool frameVisible(const ct::MonitorStreamPayload &frame) const;
     void rebuildTable(); // replay the buffer through the current filters
     void onIdFilterEdited(const QString &text);
+    void fitIdFilter(); // as wide as its hint, in the current style
     void updateCountLabel();
 
     // --- Overwrite Mode ------------------------------------------------------

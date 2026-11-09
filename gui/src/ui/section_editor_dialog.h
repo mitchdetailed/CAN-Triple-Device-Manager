@@ -93,11 +93,32 @@ private:
     // Response Length): shown for a UDS Request alone, live with `editable`.
     void updateUdsControls(bool editable);
     void onSelectUdsResultChannel();
+    // A UDS request's channels over its bytes (2.1.0).
+    void rebuildUdsRequestRows();
+    void onAddUdsRequestRow();
+    void onChangeUdsRequestRow();
+    void onRemoveUdsRequestRow();
+    int udsRequestLength() const; // the request's bytes as typed, or as kept
+    // A diagnostic answer (On Request, 2.1.0): its group shown for it alone.
+    void updateDiagControls(bool editable);
+    void onSelectDiagCountChannel();
     void updateTxModeControls(); // show Transmit Mode only for compound transmit
     // Show the Transmit Condition row only for a Triggered transmit message. A
     // separate pass from updateTxModeControls, which despite its name governs
-    // the COMPOUND cadence combo and nothing to do with Cyclic/Triggered.
+    // the COMPOUND cadence combo and nothing to do with Cyclic/Triggered. It also
+    // shows the rows the gateway's transmission modes (2.1.0) read: the
+    // received message, the gap, the frames an event sends, the heartbeat.
     void updateTriggerControls();
+    // The transmission the radios say (Standard covers Cyclic, Triggered and
+    // Device Script).
+    CommsSection::TxMode chosenTxMode() const;
+    // The received-identifier mask's rows: a receive message's alone.
+    void updateRxMaskControls(bool editable);
+    void onSelectRxIdChannel();
+    // Alive Counter tab (a transmit message's; 2.1.0).
+    void buildCounterTab(QWidget *page);
+    void applyCounterEnablement(bool editable);
+    void onSelectCounterChannel();
     void updateRelayControls();  // show relay group only for Message Relay
     void onAddressEdited();
     void reformatAddress(); // 0x%03X standard / 0x%08X extended
@@ -291,6 +312,12 @@ private:
     QSpinBox *m_udsStMinSpin = nullptr;
     QLineEdit *m_udsResultEdit = nullptr;
     QPushButton *m_udsResultButton = nullptr;
+    // Its channels over the request's bytes (2.1.0): m_section.udsRequestRows,
+    // listed, and the three buttons that edit them.
+    QListWidget *m_udsRequestRowsList = nullptr;
+    QPushButton *m_udsRequestAdd = nullptr;
+    QPushButton *m_udsRequestChange = nullptr;
+    QPushButton *m_udsRequestRemove = nullptr;
     QLineEdit *m_addressEdit;
     QLabel *m_addressDecLabel;
     QLabel *m_lengthLabel;
@@ -298,9 +325,58 @@ private:
     QLabel *m_lengthUnitLabel;
     QRadioButton *m_cyclicRadio;
     QRadioButton *m_triggeredRadio;
+    // The gateway's transmission modes (a CAN Triple 2.0 from 2.1.0;
+    // CommsSection::txMode): on a change, on an event, on receipt.
+    QRadioButton *m_onChangeRadio = nullptr;
+    QRadioButton *m_onEventRadio = nullptr;
+    QRadioButton *m_onReceiptRadio = nullptr;
+    // Sent as a diagnostic answer (TxMode::OnRequest, 2.1.0), and its group:
+    // the request it answers, its addresses, the answer's fixed bytes, the
+    // padding and the channel counting its answers.
+    QRadioButton *m_onRequestRadio = nullptr;
+    QGroupBox *m_diagGroup = nullptr;
+    QLineEdit *m_diagAddressEdit = nullptr;
+    QCheckBox *m_diagFunctionalCheck = nullptr;
+    QLineEdit *m_diagFunctionalEdit = nullptr;
+    QLineEdit *m_diagRequestEdit = nullptr;
+    QLineEdit *m_diagFixedEdit = nullptr;
+    QPushButton *m_diagUsualButton = nullptr;
+    QComboBox *m_diagPadCombo = nullptr;
+    QLineEdit *m_diagCountEdit = nullptr; // read via ct::channelField(), never text()
+    QPushButton *m_diagCountButton = nullptr;
+    QLabel *m_diagNote = nullptr;
+    // Sent by the device script alone (CommsSection::scriptSent): a transmit
+    // message, not a UDS request, on a target that runs frame buffers.
+    QRadioButton *m_scriptRadio = nullptr;
+    QLabel *m_rateLabel = nullptr;     // "Transmit Rate :", or On Change's "Heartbeat :"
+    // Editable: a preset rate, or any rate or period typed ("12.5 Hz", "40 ms").
     QComboBox *m_rateCombo;
+    QCheckBox *m_heartbeatCheck = nullptr; // On Change: a frame every period regardless
     QLabel *m_txConditionLabel;        // Triggered transmit: the gating User Condition
     QComboBox *m_txConditionCombo;     // userData is the condition's output channel name
+    QLabel *m_txSourceLabel = nullptr;      // On Receipt: the received message
+    QComboBox *m_txSourceCombo = nullptr;   // userData "bus|name"
+    QCheckBox *m_txKeepLengthCheck = nullptr;
+    QLabel *m_txGapLabel = nullptr;         // On Change/Receipt: the least gap; On Event: between
+    QSpinBox *m_txGapSpin = nullptr;
+    QLabel *m_txRepeatsLabel = nullptr;     // On Event: frames an event sends
+    QSpinBox *m_txRepeatsSpin = nullptr;
+    // A received identifier's mask (2.1.0): a receive message's rows.
+    QCheckBox *m_rxMaskCheck = nullptr;
+    QLineEdit *m_rxMaskEdit = nullptr;
+    QLabel *m_rxIdChannelLabel = nullptr;
+    QLineEdit *m_rxIdChannelEdit = nullptr; // read via ct::channelField(), never text()
+    QPushButton *m_rxIdChannelButton = nullptr;
+    // Alive Counter tab widgets (2.1.0). Null until buildCounterTab has run.
+    QCheckBox *m_counterCheck = nullptr;
+    QSpinBox *m_counterStartSpin = nullptr;
+    QSpinBox *m_counterBitsSpin = nullptr;
+    QSpinBox *m_counterMinSpin = nullptr;
+    QSpinBox *m_counterMaxSpin = nullptr;
+    QSpinBox *m_counterStepSpin = nullptr;
+    QLineEdit *m_counterChannelEdit = nullptr; // read via ct::channelField(), never text()
+    QPushButton *m_counterChannelButton = nullptr;
+    QLabel *m_counterNote = nullptr;
     QLabel *m_txModeLabel;   // compound transmit cadence (Batch / Sequential)
     QComboBox *m_txModeCombo;
     QGroupBox *m_routeGroup;
@@ -341,6 +417,15 @@ private:
     QLineEdit *m_crcChannelEdit = nullptr;   // read via ct::channelField(), never text()
     QPushButton *m_crcSelectButton = nullptr;
     QComboBox *m_crcByteCombo = nullptr;
+    // The checksum rule (2.1.0): the algorithm, its width and where in the byte
+    // its LSB sits, negation, nibbles, and the Data ID list.
+    QComboBox *m_crcAlgoCombo = nullptr;    // CHKALGO_*
+    QSpinBox *m_crcWidthSpin = nullptr;
+    QSpinBox *m_crcBitSpin = nullptr;
+    QCheckBox *m_crcNegateCheck = nullptr;
+    QCheckBox *m_crcNibblesCheck = nullptr;
+    QLabel *m_crcDataIdsLabel = nullptr;
+    QLineEdit *m_crcDataIdsEdit = nullptr;  // 16 hex bytes
     QLineEdit *m_crcPolyEdit = nullptr;
     QLineEdit *m_crcInitEdit = nullptr;
     QLineEdit *m_crcXorEdit = nullptr;
@@ -366,6 +451,10 @@ private:
         QComboBox *idOrder = nullptr;
         QComboBox *runFirst = nullptr;
         QComboBox *runLast = nullptr;
+        // 2.1.0: Data ID — the byte the frame's counter is in, and which nibble.
+        // (Length has no value: its page is empty.)
+        QComboBox *dataIdByte = nullptr;
+        QComboBox *dataIdNibble = nullptr;
     };
     QVector<CrcRow> m_crcRows;
     QGridLayout *m_crcRowsGrid = nullptr;

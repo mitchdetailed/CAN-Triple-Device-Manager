@@ -122,7 +122,9 @@ normally.</td></tr>
 <code>"receive"|"transmit"|"relay"|"off"</code>, <code>id</code>,
 <code>extended</code>, <code>fd</code>, <code>lengthBytes</code>,
 <code>alignment</code> = <code>"normal"|"wordswap"</code>,
-<code>rateHz</code>/<code>cyclic</code> (transmit),
+<code>rateHz</code>/<code>cyclic</code>/<code>scriptSent</code> (transmit;
+<code>scriptSent</code> is Transmission: Device Script, a CAN Triple 2.0 from
+firmware 2.0.12),
 <code>timeoutMs</code> (receive), and <code>rows</code> — an array of
 <code>{channel, startBit, bitLength, dbcType, factor, offset, default,
 clampToRange}</code> with <code>dbcType</code> =
@@ -160,11 +162,24 @@ no name, so removal is by 1-based index.</td></tr>
 <tr><td><code>ct.ops</code></td>
 <td>Every math operation by name: <code>ADD SUB MUL DIV SCALE MIN MAX AND OR
 ABS NEG SQRT FLOOR CEIL ROUND MOD XOR LAND LOR LNOT GT GE LT LE EQ NE MULADD
-CLAMP LERP SELECT WRAP</code>.</td></tr>
+CLAMP LERP SELECT WRAP EMA</code>. EMA, the exponential moving average, is a
+maths row's alone (not an expression in a device script), on a CAN Triple 2.0
+from firmware 2.0.12.</td></tr>
 <tr><td><code>ct.conditions()</code>, <code>ct.counters()</code>,
 <code>ct.timers()</code>, <code>ct.integrators()</code>,
-<code>ct.tables2x16()</code>, <code>ct.tables8x8()</code></td>
-<td>Read-only summaries (phase 1). Create these in their dialogs.</td></tr>
+<code>ct.pids()</code>, <code>ct.tables()</code></td>
+<td>Read-only summaries (phase 1). Create these in their dialogs.
+<code>ct.pids()</code> lists each PID controller's <code>output</code>, its
+<code>measure</code>d channel and whether it is <code>active</code>.
+<code>ct.tables()</code> lists every lookup table: <code>axes</code> (1, 2
+or 3), <code>output</code>, the output's <code>dataType</code> and
+<code>decimals</code>, and for each axis its channel, its number of sites,
+the type its sites are kept in and whether that is the channel's own
+(<code>xChannel</code>, <code>xSites</code>, <code>xType</code>,
+<code>xDefault</code>, and the same for Y on a table of 2 or 3 axes and for Z
+on one of 3). <code>ct.tables2x16()</code> and <code>ct.tables8x8()</code>,
+from before tables came in one kind, still list the 1-axis and the 2-axis
+tables.</td></tr>
 </table>
 
 <h2>A worked example</h2>

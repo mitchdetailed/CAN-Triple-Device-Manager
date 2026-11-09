@@ -16,7 +16,8 @@ class ChannelCatalog
 public:
     ChannelCatalog();
 
-    // All (user-created) channels, sorted by name.
+    // Every channel the lists offer, sorted by name: the user channels, and the
+    // device channels of the product this document is for (setForCanTriple2).
     QList<Channel> allChannels() const;
     QStringList categories() const;
     QList<Channel> channelsInCategory(const QString &category) const;
@@ -40,6 +41,14 @@ public:
     void addOrUpdateUserChannel(const Channel &c);
     void removeUserChannel(const QString &name);
 
+    // The product the document is for, which decides the device channels
+    // allChannels() and search() offer (deviceChannelsFor). The Configuration
+    // keeps it in step with its target (Configuration::capacity()). findByName()
+    // still finds every device channel, so a reference one of them already has
+    // keeps its type, range and unit wherever it is shown.
+    void setForCanTriple2(bool canTriple2) { m_forCanTriple2 = canTriple2; }
+    bool forCanTriple2() const { return m_forCanTriple2; }
+
     // Device channels — produced by the firmware, not by anything in the
     // configuration. They are always present, cannot be created, edited or
     // deleted, and are not saved in the .ct3 (a document stores references to
@@ -55,14 +64,23 @@ public:
     // 1.0.15, frames each bus was asked to transmit and could not (the first
     // extended device channels, DEVCH_EXT_BASE onward).
     //
-    // Every device channel is mapped on a Send whether the document reads it or
-    // not, so all DEVCH_TOTAL are always live and always visible in Monitor
-    // Channels. They are diagnostics: the moment you want them is a bus fault,
-    // and that is the worst possible moment to find out you had to have
-    // referenced them in advance. The cost is DEVCH_TOTAL of MAX_SIGNALS plus 6 bytes each per tick
-    // on the value stream while a monitor is open — see the reasoning in
-    // mapToDevice, which is where the allocation happens.
+    // Every device channel the target's product publishes is mapped on a Send
+    // whether the document reads it or not, so they are always live and always
+    // visible in Monitor Channels. They are diagnostics: the moment you want
+    // them is a bus fault, and that is the worst possible moment to find out
+    // you had to have referenced them in advance. The cost is one channel slot
+    // each plus 6 bytes each per tick on the value stream while a monitor is
+    // open — see the reasoning in mapToDevice, which is where the allocation
+    // happens. The ones only a CAN Triple 2.0 publishes (Channel::
+    // canTriple2Only) cost a configuration for the original CAN Triple
+    // nothing: it maps one only if it reads it, and the lists do not offer it.
     static const QList<Channel> &deviceChannels();
+    // The device channels a configuration for that product maps and offers:
+    // every one for a CAN Triple 2.0, all but the canTriple2Only ones for the
+    // original CAN Triple.
+    static QList<Channel> deviceChannelsFor(bool canTriple2);
+    // Whether this name is a device channel, of either product. A name stays
+    // reserved whatever the document's target: the target can change.
     static bool isDeviceChannel(const QString &name);
     static QString deviceOnTimeName(); // still named directly by the tests and the help text
 
@@ -87,6 +105,8 @@ public:
 
 private:
     QList<Channel> m_userChannels;
+    // A new document's target, DeviceCapacity::builtIn(), is the original.
+    bool m_forCanTriple2 = false;
 };
 
 } // namespace ct

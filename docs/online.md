@@ -132,7 +132,7 @@ Who built this board, what it is, and when. Five values, burned into the STM32's
 
 **None of it can ever change.** OTP memory is programmed once and has no erase, so what a unit reports here it reports for the life of the part — which is what makes it worth quoting on a warranty claim, and why this application has no way to write it. Burning the record is a manufacturing step performed once by a separate tool.
 
-Below the record the dialog names the **Board** — CAN Triple or CAN Triple 2.0, with a revision where the unit records one — and its **Processor**. These come from the chip itself rather than from the burned text, so they are right even on a unit whose record was never burned (firmware 1.0.15 and newer).
+Below the record the dialog names the **Board** — CAN Triple or CAN Triple 2.0, with a revision where the unit records one — and its **Processor**. These come from the chip itself rather than from the burned text, so they are right even on a unit whose record was never burned (firmware 1.0.15 and newer). The exception is a CAN Triple 2.0's revision: from firmware 2.1.0 the unit reads it from the HW Version in its record, such as 2.01, so the two agree. A unit whose record has no HW Version in that form shows revision 2.00, which Device Status calls *assumed*.
 
 It is a separate dialog from Device Status for that reason. Device Status answers *what is this device doing*, and every line of it can differ between two readings a second apart. This answers *what is this device*, and no line of it can differ at all.
 
@@ -141,6 +141,38 @@ It is a separate dialog from Device Status for that reason. Device Status answer
 The date is read as DDMMYYYY. A field that is not a readable date is shown exactly as it was burned and labelled as such, rather than corrected to the nearest plausible day — a wrong date presented as a right one is worse than one that visibly does not parse.
 
 No password is needed, deliberately. Nothing here describes a configuration, and an RMA cannot be conditioned on holding the password of the configuration being returned as faulty — so a locked-down unit still answers this. On firmware older than the command the dialog says so and points out that the record is in the chip either way, so nobody concludes the board was never provisioned and burns a second one over the top of it.
+
+<a id="event-log"></a>
+
+## Event Log…
+
+A [CAN Triple 2.0](can-triple-2.md) with firmware 2.1.0 or later keeps a log of what has happened to it, in memory a power cut does not lose: the 128 most recent events, the oldest dropped first. **Online → Event Log…** reads it, newest first. It is the first thing to look at when a unit in a vehicle "did something odd last Tuesday".
+
+<table>
+<tr><th>What</th><th>Detail</th></tr>
+<tr><td>Started</td><td>Why: power on, a brownout, the reset pin, a restart
+asked for (an update, a command), or the watchdog — the firmware stopped
+responding.</td></tr>
+<tr><td>New firmware's first start</td><td>The version now running.</td></tr>
+<tr><td>Configuration saved</td><td>Its version, from a Send.</td></tr>
+<tr><td>Stored configuration not loaded</td><td>Why: it belongs to another unit,
+or needs more memory than this firmware has, …</td></tr>
+<tr><td>CAN<i>n</i> went bus-off</td><td>At most one record a minute for each
+bus; a repeat says how many times since the last.</td></tr>
+<tr><td>CAN<i>n</i> went error passive</td><td>The bus's transmit and receive
+error counts.</td></tr>
+<tr><td>Supply dipped</td><td>How low: below 8 V, once it had been above 9 V
+(so a bench supply turned up slowly is not a dip).</td></tr>
+<tr><td>Supply back</td><td>Above 9 V again, and the lowest it went.</td></tr>
+<tr><td>Device script stopped on a fault</td><td>The fault.</td></tr>
+<tr><td>Asleep / Awake</td><td><a href="gateway.md#sleep">Vehicle sleep</a>
+beginning and ending.</td></tr>
+<tr><td>Log cleared</td><td>The firmware that cleared it.</td></tr>
+</table>
+
+**When** is the start the event happened in — the unit counts its starts — and how long after it, plus how long ago for the current start. A record a power cut caught half-written reads as *lost* rather than as whatever was there before.
+
+**Refresh** reads it again, **Save As…** writes it to a CSV file for a support request, and **Clear…** empties it; like a Send, clearing needs the unit's Send password. Reading it needs none.
 
 <a id="brightness"></a>
 

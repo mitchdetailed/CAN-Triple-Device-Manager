@@ -33,6 +33,11 @@ simpler networks (short buses, few nodes).</td></tr>
 <tr><td><b>Termination Resistor :</b></td><td>Off / On</td><td>Enables the bus's
 built-in 120Ω termination resistor. Applied regardless of Mode — a bus can be
 terminated while Off.</td></tr>
+<tr><td><b>Vehicle Sleep :</b></td><td>Not watched / a number of seconds
+quiet</td><td>Watches the bus for the vehicle going to sleep: while every
+watched bus has been quiet that long, the unit sends none of its own traffic.
+A CAN Triple 2.0 with firmware 2.1.0 — see <a href="gateway.md#sleep">Vehicle
+sleep</a>.</td></tr>
 </table>
 
 > **Note:** Bus options take effect on the device when you Send the configuration (see [Online: Send, Get &amp; Flash](online.md)), and they persist across power cycles once saved to flash. A Get Configuration reads the live bus setup back from the device.
@@ -51,6 +56,12 @@ supplier saved.</td></tr>
 <tr><td><b>Import DBC…</b></td><td>Import messages and signals from a .dbc file,
 as receive or transmit messages — see <a href="dbc-import.md">DBC
 Import</a>.</td></tr>
+<tr><td><b>Export DBC…</b></td><td>Write this bus's messages as a .dbc file, for
+another tool to decode them — see <a href="dbc-import.md#export">Exporting a
+DBC</a>.</td></tr>
+<tr><td><b>OBD-II…</b></td><td>Answer an OBD-II scan tool as an ECU: the PIDs you
+give channels, the VIN, no trouble codes. A CAN Triple 2.0 with firmware 2.1.0
+— see <a href="gateway.md#obd">OBD-II</a>.</td></tr>
 <tr><td><b>New…</b></td><td>Create a section and open the section
 editor.</td></tr>
 <tr><td><b>Edit…</b></td><td>Open the selected section in the section editor.
@@ -299,19 +310,24 @@ beside it shows the decimal value and flags an ID that exceeds the 11-bit or
 messages only — a transmit message is the frame it composes, while a receive
 message's length comes from the sender. Classic frames are 0–8 bytes; FD frames
 also allow 12, 16, 20, 24, 32, 48 and 64.</td></tr>
-<tr><td><b>Transmission :</b></td><td><b>Cyclic</b> or <b>Triggered</b>. Transmit
-messages only. <b>Cyclic</b> transmits every period, as it always has;
-<b>Triggered</b> transmits only while a chosen
+<tr><td><b>Transmission :</b></td><td><b>Cyclic</b>, <b>Triggered</b> or
+<b>Device Script</b>. Transmit messages only. <b>Cyclic</b> transmits every
+period, as it always has; <b>Triggered</b> transmits only while a chosen
 <a href="conditions.md">User Condition</a> is true — see
-<a href="#triggered">below</a>.</td></tr>
+<a href="#triggered">below</a>; <b>Device Script</b> transmits only when the
+<a href="device-scripts.md#frames">device script</a> sends it — see
+<a href="#script-sent">below</a>.</td></tr>
 <tr><td><b>Transmit Condition :</b></td><td>Appears only while
 <b>Triggered</b> is selected. It lists the document's active
 <a href="conditions.md">User Conditions</a>, and only a User Condition can be
 chosen — no other channel is offered, however boolean it happens to
 be.</td></tr>
-<tr><td><b>Transmit Rate :</b></td><td>1, 2, 5, 10, 20, 50, 100 or 200 Hz. A
-rate read back from the device that falls outside the presets is inserted into
-the list rather than snapped to the nearest. When each transmission actually
+<tr><td><b>Transmit Rate :</b></td><td>A rate or a period: one of the presets,
+1, 2, 5, 10, 20, 50, 100 or 200 Hz, or one typed, such as <code>12.5 Hz</code>
+or <code>40 ms</code>, anywhere from 5 ms to 65,535 ms (see
+<a href="gateway.md#period">Any transmit period</a>). A rate or period read
+back from the device is shown as it is, not snapped to the nearest preset.
+When each transmission actually
 happens — phase spreading, ordering, what an oversubscribed bus does, and what
 a 200 Hz message's payload actually refreshes — is on
 <a href="engine.md">Order &amp; Timing of Operations</a>.</td></tr>
@@ -321,6 +337,8 @@ period; <b>Sequential (one ID per period, round-robin)</b> sends one.</td></tr>
 </table>
 
 The **Gateway Routing (CAN Triple)** group — **Route this message to :** with a checkbox per bus — forwards this one message's frames to other buses. The source bus is never routed back and stays disabled. For forwarding whole ranges of IDs by mask, use a [Message Relay](relays.md) instead; in relay mode this group is replaced by the **Message Relay** group.
+
+A transmit message on a CAN Triple 2.0 with firmware 2.1.0 can also be sent **On Change**, **On Event**, **On Receipt** or **On Request**, carry an **Alive Counter**, and a receive message can take a range of identifiers through an **Identifier Mask**: see [Gateway Functions](gateway.md). The **Transmit Rate** takes a period as well as a rate on every unit — see [Any transmit period](gateway.md#period).
 
 <a id="triggered"></a>
 
@@ -351,6 +369,14 @@ Dropping the condition stops transmission immediately, mid-period if that is whe
 The Config Summary prints such a message as "triggered on *channel*". A cyclic message says nothing there, because cyclic is what a transmit message has always been and every line would otherwise carry a word meaning "normal". See [Validation &amp; the Config Summary](validation-report.md).
 
 > **Note:** Earlier releases stored **Transmission** in the file and then ignored it: a message set to Triggered transmitted cyclically like any other. That is why a file using a transmit condition is refused by an older build of the program rather than opened — the older build would read the section as a perfectly ordinary message, find nothing missing, and send one that transmits continuously where you had configured it to transmit only on a condition.
+
+<a id="script-sent"></a>
+
+### Sent by the device script
+
+**Device Script** hands the message to the [device script](device-scripts.md#frames): it goes out only when the script calls `send()` on it, and never on a period or a condition of its own, so the **Transmit Rate** is greyed. Each send is built the way the device always builds this message — its channels packed in, its compound identifiers and its CRC8 too — over whatever bytes the script set, and queued on its bus at once.
+
+It needs a **CAN Triple 2.0 on firmware 2.0.12 or later**; elsewhere the choice is greyed with the reason. An older firmware does not know the setting and would send the message on its period instead, so Check Channels and Send refuse it for such a target. A message left on **Cyclic** or **Triggered** can still be sent by a script as well, in between its own transmissions. The Config Summary prints such a message as "sent by the device script".
 
 ### Channels tab
 
@@ -422,6 +448,8 @@ Bit numbering: bits count 0–7 right-to-left within a byte (bit 0 is the LSB), 
 <a id="crc8"></a>
 
 ## Transmit CRC8
+
+> **Note:** On a CAN Triple 2.0 with firmware 2.1.0 the checksum can also be a CRC-16, a Sum or an XOR, of 4 to 16 bits, anywhere in the frame — see [Checksums](gateway.md#checksum). This section describes the CRC-8 every unit computes.
 
 A **Transmit CRC8** message is a transmit message that stamps a CRC-8 checksum into one byte of every frame it sends. In every other respect it is an ordinary transmit message — same Parameters fields, same Transmitted Channels tab and frame map, same rates, routing, markings, CAN FD and compound behaviour — and the third tab, **CRC8**, holds the checksum's recipe.
 
@@ -524,7 +552,7 @@ Check Channels rules on the recipe:
 
 ## UDS requests
 
-A **UDS Request** section makes the unit a diagnostic tester: it sends one UDS request (ISO 14229 over ISO 15765-2) to an ECU, cyclically or when a User Condition holds, and decodes the response into channels. It needs a [CAN Triple 2.0 with firmware 2.0.4](can-triple-2.md#uds) or later as the document's target; Check Channels says so otherwise.
+A **UDS Request** section makes the unit a diagnostic tester: it sends one UDS request (ISO 14229 over ISO 15765-2) to an ECU, cyclically or when a User Condition holds, and decodes the response into channels. It needs a [CAN Triple 2.0 with firmware 2.0.4](can-triple-2.md#uds) or later as the document's target; Check Channels says so otherwise. From firmware 2.1.0 its **Request Channels** put live values into the request — see [Live data in UDS requests](gateway.md#uds-channels) — and the unit can be the ECU instead, [answering requests](gateway.md#answers).
 
 <table>
 <tr><th>Field</th><th>Meaning</th></tr>

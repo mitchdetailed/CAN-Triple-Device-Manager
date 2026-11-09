@@ -11,6 +11,7 @@
 #include "../protocol/wire_structs.h" // TABLE_2X16_SITES, MSGPROT_*
 #include "comms_template.h"          // kCommsTemplateFileType - the .ct3t marker
 #include "config_file.h"             // the format-2 .ct3 container
+#include "lookup_table.h"            // adoptChannelTypes: older tables' axes
 
 // The application version, stamped into every saved file as `writtenBy`. Only
 // the application target defines it; the test binaries link this translation
@@ -240,6 +241,19 @@ bool CommsSection::mentionsChannel(const QString &channelName) const
     // Remove Unused Channels collect a channel the checksum is publishing to.
     if (crcChannel.compare(channelName, Qt::CaseInsensitive) == 0 && isCrc8())
         return true;
+    // So are the channels an alive counter and a masked receive tell (2.1.0),
+    // for the same reason.
+    if (counterEnabled && isTransmit()
+        && counterChannel.compare(channelName, Qt::CaseInsensitive) == 0)
+        return true;
+    if (rxMasked && isReceive() && rxIdChannel.compare(channelName, Qt::CaseInsensitive) == 0)
+        return true;
+    if (isDiagAnswer() && diagCountChannel.compare(channelName, Qt::CaseInsensitive) == 0)
+        return true;
+    if (isUds())
+        for (const CommsChannelRow &r : udsRequestRows)
+            if (r.channelName.compare(channelName, Qt::CaseInsensitive) == 0)
+                return true;
     const auto anyOf = [&channelName](const QList<CommsChannelRow> &list) {
         for (const CommsChannelRow &r : list)
             if (r.channelName.compare(channelName, Qt::CaseInsensitive) == 0)
@@ -287,11 +301,17 @@ QString CommsSection::displayDetail(bool revealed) const
                                                            : QStringLiteral(" (hidden)"));
     }
     QStringList parts;
-    parts << (device == SectionDevice::TransmitMessage ? QStringLiteral("transmit")
+    parts << (isDiagAnswer()                           ? QStringLiteral("diagnostic answer")
+              : device == SectionDevice::TransmitMessage ? QStringLiteral("transmit")
               : device == SectionDevice::TransmitCrc8  ? QStringLiteral("transmit CRC8")
               : device == SectionDevice::MessageRelay  ? QStringLiteral("relay")
               : device == SectionDevice::UdsRequest    ? QStringLiteral("UDS request")
                                                        : QStringLiteral("receive"));
+    // An answer says what it answers: the request's bytes, on its address.
+    if (isDiagAnswer() && !diagRequest.isEmpty())
+        parts << QStringLiteral("to %1 on 0x%2")
+                     .arg(QString::fromLatin1(diagRequest.toHex(' ')).toUpper(),
+                          QString::number(diagRequestAddress, 16).toUpper());
     QString id = QStringLiteral("ID 0x") + QString::number(baseAddress, 16).toUpper();
     if (extended)
         id += QStringLiteral(" (extended)");
@@ -324,6 +344,10 @@ QJsonObject CommsSection::toJson() const
     o["routeEnable"] = routeEnable;
     o["routeBusMask"] = routeBusMask;
     o["cyclic"] = cyclic;
+    // Written only when set, as the trigger is, so a file without the feature
+    // is the file it always was.
+    if (scriptSent)
+        o["scriptSent"] = true;
     o["transmitRateHz"] = transmitRateHz;
     o["transmitPeriodMs"] = transmitPeriodMs;
     // Written only when there is one, so a Cyclic message carries no trace of
@@ -347,6 +371,13 @@ QJsonObject CommsSection::toJson() const
         o["udsBlockSize"] = udsBlockSize;
         o["udsStMin"] = udsStMin;
         o["udsResultChannel"] = udsResultChannel;
+        // Schema 28: channels over the request's bytes (2.1.0), only when any.
+        if (!udsRequestRows.isEmpty()) {
+            QJsonArray requestRows;
+            for (const CommsChannelRow &r : udsRequestRows)
+                requestRows.append(r.toJson());
+            o["udsRequestChannels"] = requestRows;
+        }
     }
     // Schema 16: the Transmit CRC8 recipe, written only when the section IS
     // one — an ordinary message carries no trace of the feature, the same
@@ -368,15 +399,82 @@ QJsonObject CommsSection::toJson() const
                          : e.type == CrcElement::Raw     ? "raw"
                          : e.type == CrcElement::IdAll   ? "idAll"
                          : e.type == CrcElement::DataRun ? "dataRun"
+                         : e.type == CrcElement::Length  ? "length"
+                         : e.type == CrcElement::DataId  ? "dataId"
                                                          : "data";
             eo["value"] = e.value;
             if (e.type == CrcElement::DataRun)
                 eo["last"] = e.last;
             if (e.type == CrcElement::IdAll && e.lsbFirst)
                 eo["lsbFirst"] = true;
+            if (e.type == CrcElement::DataId && e.highNibble)
+                eo["highNibble"] = true;
             elems.append(eo);
         }
         o["crcElements"] = elems;
+        // Schema 28: the checksum rule, each key only where it is not what the
+        // CRC-8 every rule before it was.
+        if (crcAlgorithm != CHKALGO_CRC)
+            o["crcAlgorithm"] = crcAlgorithm == CHKALGO_SUM ? "sum" : "xor";
+        if (crcWidth != 8)
+            o["crcWidth"] = crcWidth;
+        if (crcBitOffset != 0)
+            o["crcBitOffset"] = crcBitOffset;
+        if (crcNegate)
+            o["crcNegate"] = true;
+        if (crcNibbles)
+            o["crcNibbles"] = true;
+        if (!crcDataIds.isEmpty()) {
+            QByteArray ids;
+            for (const int id : crcDataIds)
+                ids.append(char(id & 0xFF));
+            o["crcDataIds"] = QString::fromLatin1(ids.toHex()).toUpper();
+        }
+    }
+    // Schema 28: the gateway's functions (a CAN Triple 2.0 from 2.1.0), each
+    // written only where it is set.
+    if (txMode != TxMode::Standard)
+        o["txMode"] = txMode == TxMode::OnChange    ? "onChange"
+                      : txMode == TxMode::OnEvent   ? "onEvent"
+                      : txMode == TxMode::OnRequest ? "onRequest"
+                                                    : "onReceipt";
+    if (txMode == TxMode::OnRequest) {
+        QJsonObject d{
+            {QStringLiteral("request"), QString::fromLatin1(diagRequest.toHex(' ')).toUpper()},
+            {QStringLiteral("fixed"), QString::fromLatin1(diagFixed.toHex(' ')).toUpper()},
+            {QStringLiteral("address"), QString::number(diagRequestAddress, 16).toUpper()},
+            {QStringLiteral("pad"), diagPadByte},
+        };
+        if (diagFunctional)
+            d[QStringLiteral("functional")] = QString::number(diagFunctionalAddress, 16).toUpper();
+        if (!diagCountChannel.isEmpty())
+            d[QStringLiteral("countChannel")] = diagCountChannel;
+        o["diag"] = d;
+    }
+    if (txGapMs != 0)
+        o["txGapMs"] = txGapMs;
+    if (txRepeats != 1)
+        o["txRepeats"] = txRepeats;
+    if (!txHeartbeat)
+        o["txHeartbeat"] = false;
+    if (txSourceBus != 0 || !txSourceMessage.isEmpty()) {
+        o["txSourceBus"] = txSourceBus;
+        o["txSourceMessage"] = txSourceMessage;
+    }
+    if (txKeepLength)
+        o["txKeepLength"] = true;
+    if (counterEnabled)
+        o["counter"] = QJsonObject{
+            {QStringLiteral("startBit"), counterStartBit},
+            {QStringLiteral("bits"), counterBits},
+            {QStringLiteral("min"), counterMin},
+            {QStringLiteral("max"), counterMax},
+            {QStringLiteral("step"), counterStep},
+            {QStringLiteral("channel"), counterChannel},
+        };
+    if (rxMasked) {
+        o["rxIdMask"] = QString::number(rxIdMask, 16).toUpper();
+        o["rxIdChannel"] = rxIdChannel;
     }
     // Schema 14. ONE key, written only when there is a tier to record, so an
     // ordinary message carries no trace of the feature — the idiom the v20
@@ -429,6 +527,7 @@ CommsSection CommsSection::fromJson(const QJsonObject &o, int fileVersion)
     s.routeEnable = o["routeEnable"].toBool(false);
     s.routeBusMask = o["routeBusMask"].toInt(0);
     s.cyclic = o["cyclic"].toBool(true);
+    s.scriptSent = o["scriptSent"].toBool(false);
     s.transmitRateHz = o["transmitRateHz"].toInt(50);
     s.transmitPeriodMs = o["transmitPeriodMs"].toInt(0);
     s.transmitCondition = o["transmitCondition"].toString();
@@ -451,6 +550,8 @@ CommsSection CommsSection::fromJson(const QJsonObject &o, int fileVersion)
         s.udsBlockSize = qBound(0, o["udsBlockSize"].toInt(0), 255);
         s.udsStMin = qBound(0, o["udsStMin"].toInt(0), 127);
         s.udsResultChannel = o["udsResultChannel"].toString();
+        for (const auto &v : o["udsRequestChannels"].toArray())
+            s.udsRequestRows.append(CommsChannelRow::fromJson(v.toObject()));
     }
     // ---- Transmit CRC8 recipe, schema 16 ----
     // Absent keys land on the struct defaults, which is also what an older
@@ -459,17 +560,29 @@ CommsSection CommsSection::fromJson(const QJsonObject &o, int fileVersion)
     // and clamp to a byte, because a hand-edited out-of-range polynomial
     // must not silently become a different one on the wire.
     if (s.device == SectionDevice::TransmitCrc8) {
+        // Up to 16 bits (schema 28: a CRC-16's), never wider: a hand-edited
+        // value past them is clamped, not taken modulo, and validation refuses a
+        // value wider than the rule (an 8-bit CRC's polynomial over 0xFF).
         const auto hexByte = [&o](const char *key) {
             QString t = o[QLatin1String(key)].toString(QStringLiteral("0"));
             if (t.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
                 t = t.mid(2);
-            return int(qBound(0u, t.toUInt(nullptr, 16), 255u));
+            return int(qBound(0u, t.toUInt(nullptr, 16), 0xFFFFu));
         };
         s.crcChannel = o["crcChannel"].toString();
         s.crcByteLocation = qBound(0, o["crcByteLocation"].toInt(0), 63);
         s.crcPolynomial = hexByte("crcPolynomial");
         s.crcInitValue = hexByte("crcInitValue");
         s.crcFinalXor = hexByte("crcFinalXor");
+        const QString algo = o["crcAlgorithm"].toString();
+        s.crcAlgorithm = algo == "sum" ? CHKALGO_SUM : algo == "xor" ? CHKALGO_XOR : CHKALGO_CRC;
+        s.crcWidth = qBound(4, o["crcWidth"].toInt(8), 16);
+        s.crcBitOffset = qBound(0, o["crcBitOffset"].toInt(0), 7);
+        s.crcNegate = o["crcNegate"].toBool(false);
+        s.crcNibbles = o["crcNibbles"].toBool(false);
+        const QByteArray ids = QByteArray::fromHex(o["crcDataIds"].toString().toLatin1());
+        for (int k = 0; k < qMin(int(ids.size()), CRC8_DATAID_COUNT); ++k)
+            s.crcDataIds.append(quint8(ids[k]));
         s.crcRefIn = o["crcRefIn"].toBool(false);
         s.crcRefOut = o["crcRefOut"].toBool(false);
         for (const QJsonValue &v : o["crcElements"].toArray()) {
@@ -480,20 +593,70 @@ CommsSection CommsSection::fromJson(const QJsonObject &o, int fileVersion)
                      : t == "raw"     ? CrcElement::Raw
                      : t == "idAll"   ? CrcElement::IdAll
                      : t == "dataRun" ? CrcElement::DataRun
+                     : t == "length"  ? CrcElement::Length
+                     : t == "dataId"  ? CrcElement::DataId
                                       : CrcElement::Data;
-            const int cap = e.type == CrcElement::Id      ? 3
-                            : e.type == CrcElement::IdAll ? 4
-                            : e.type == CrcElement::Raw   ? 255
-                                                          : 63; // Data, DataRun
+            const int cap = e.type == CrcElement::Id       ? 3
+                            : e.type == CrcElement::IdAll  ? 4
+                            : e.type == CrcElement::Raw    ? 255
+                            : e.type == CrcElement::Length ? 0
+                                                           : 63; // Data, DataRun, DataId
             e.value = qBound(0, eo["value"].toInt(0), cap);
             e.last = qBound(0, eo["last"].toInt(0), 63);
             e.lsbFirst = eo["lsbFirst"].toBool(false);
+            e.highNibble = eo["highNibble"].toBool(false);
             s.crcElements.append(e);
             /* The most a rule holds anywhere (a CAN Triple 2.0's long rules):
              * hand-added rows past it are dropped. */
             if (s.crcElements.size() >= CRC8_MAX_RULE_ELEMENTS)
                 break;
         }
+    }
+    // ---- the gateway's functions, schema 28 ----
+    {
+        const QString mode = o["txMode"].toString();
+        s.txMode = mode == "onChange"    ? TxMode::OnChange
+                   : mode == "onEvent"   ? TxMode::OnEvent
+                   : mode == "onReceipt" ? TxMode::OnReceipt
+                   : mode == "onRequest" ? TxMode::OnRequest
+                                         : TxMode::Standard;
+        if (s.txMode == TxMode::OnRequest) {
+            const QJsonObject d = o["diag"].toObject();
+            const auto hexBytes = [](const QString &text, int most) {
+                return QByteArray::fromHex(text.toLatin1()).left(most);
+            };
+            s.diagRequest = hexBytes(d["request"].toString(), DIAG_REQUEST_MAX);
+            s.diagFixed = hexBytes(d["fixed"].toString(), UDS_REQUEST_MAX - 1);
+            s.diagRequestAddress = d["address"].toString(QStringLiteral("7E0")).toUInt(nullptr, 16)
+                                   & 0x1FFFFFFFu;
+            s.diagFunctional = d.contains(QStringLiteral("functional"));
+            if (s.diagFunctional)
+                s.diagFunctionalAddress =
+                    d["functional"].toString().toUInt(nullptr, 16) & 0x1FFFFFFFu;
+            s.diagPadByte = qBound(-1, d["pad"].toInt(0), 255);
+            s.diagCountChannel = d["countChannel"].toString();
+        }
+        s.txGapMs = qBound(0, o["txGapMs"].toInt(0), 65535);
+        s.txRepeats = qBound(1, o["txRepeats"].toInt(1), 255);
+        s.txHeartbeat = o["txHeartbeat"].toBool(true);
+        s.txSourceBus = qBound(0, o["txSourceBus"].toInt(0), 3);
+        s.txSourceMessage = o["txSourceMessage"].toString();
+        s.txKeepLength = o["txKeepLength"].toBool(false);
+        const QJsonObject counter = o["counter"].toObject();
+        s.counterEnabled = !counter.isEmpty();
+        if (s.counterEnabled) {
+            s.counterStartBit = qBound(0, counter["startBit"].toInt(0), 511);
+            s.counterBits = qBound(1, counter["bits"].toInt(4), MSGOPT_COUNTER_BITS_MAX);
+            s.counterMin = qBound(0, counter["min"].toInt(0), 0xFFFF);
+            s.counterMax = qBound(0, counter["max"].toInt(15), 0xFFFF);
+            s.counterStep = qBound(1, counter["step"].toInt(1), 255);
+            s.counterChannel = counter["channel"].toString();
+        }
+        s.rxMasked = o.contains(QStringLiteral("rxIdMask"));
+        if (s.rxMasked)
+            s.rxIdMask = o["rxIdMask"].toString(QStringLiteral("1FFFFFFF")).toUInt(nullptr, 16)
+                         & 0x1FFFFFFFu;
+        s.rxIdChannel = o["rxIdChannel"].toString();
     }
     // ---- protection tier, schema 14, read in strict order ----
     //
@@ -549,6 +712,8 @@ QJsonObject BusConfig::toJson() const
     o["rateKbps"] = rateKbps;
     o["dataRateKbps"] = dataRateKbps;
     o["termination"] = termination;
+    if (sleepIdleMs > 0) // schema 28, only where the bus is watched
+        o["sleepIdleMs"] = sleepIdleMs;
     QJsonArray arr;
     for (const CommsSection &s : sections)
         arr.append(s.toJson());
@@ -563,6 +728,7 @@ BusConfig BusConfig::fromJson(const QJsonObject &o, int fileVersion)
     b.rateKbps = o["rateKbps"].toInt(1000);
     b.dataRateKbps = o["dataRateKbps"].toInt(0);
     b.termination = o["termination"].toBool(false);
+    b.sleepIdleMs = qBound(0, o["sleepIdleMs"].toInt(0), 65535);
     for (const auto &v : o["sections"].toArray())
         b.sections.append(CommsSection::fromJson(v.toObject(), fileVersion));
     return b;
@@ -981,6 +1147,95 @@ IntegratorRow IntegratorRow::fromJson(const QJsonObject &o)
     return g;
 }
 
+QStringList PidRow::inputChannels() const
+{
+    QStringList out;
+    const auto add = [&out](const QString &name) {
+        if (!name.isEmpty() && !out.contains(name, Qt::CaseInsensitive))
+            out.append(name);
+    };
+    add(measureChannel);
+    if (setpointIsChannel)
+        add(setpointChannel);
+    if (kpIsChannel)
+        add(kpChannel);
+    if (kiIsChannel)
+        add(kiChannel);
+    if (kdIsChannel)
+        add(kdChannel);
+    add(feedForwardChannel);
+    add(enableChannel);
+    add(trackChannel);
+    add(resetChannel);
+    return out;
+}
+
+// Schema 28 (the gateway's, unreleased when the PID controllers joined it):
+// "pidControllers", one of these each.
+QJsonObject PidRow::toJson() const
+{
+    QJsonObject o;
+    o["output"] = outputChannel;
+    o["measure"] = measureChannel;
+    o["setpointIsChannel"] = setpointIsChannel;
+    o["setpointChannel"] = setpointChannel;
+    o["setpoint"] = setpointValue;
+    o["kpIsChannel"] = kpIsChannel;
+    o["kpChannel"] = kpChannel;
+    o["kp"] = kp;
+    o["kiIsChannel"] = kiIsChannel;
+    o["kiChannel"] = kiChannel;
+    o["ki"] = ki;
+    o["kdIsChannel"] = kdIsChannel;
+    o["kdChannel"] = kdChannel;
+    o["kd"] = kd;
+    o["feedForward"] = feedForwardChannel;
+    o["enable"] = enableChannel;
+    o["track"] = trackChannel;
+    o["reset"] = resetChannel;
+    o["outMin"] = outMin;
+    o["outMax"] = outMax;
+    o["iMin"] = iMin;
+    o["iMax"] = iMax;
+    o["derivativeFilter"] = derivativeFilter;
+    o["derivativeOnError"] = derivativeOnError;
+    o["deadband"] = deadband;
+    o["active"] = active;
+    return o;
+}
+
+PidRow PidRow::fromJson(const QJsonObject &o)
+{
+    PidRow p;
+    p.outputChannel = o["output"].toString();
+    p.measureChannel = o["measure"].toString();
+    p.setpointIsChannel = o["setpointIsChannel"].toBool(false);
+    p.setpointChannel = o["setpointChannel"].toString();
+    p.setpointValue = o["setpoint"].toDouble(0);
+    p.kpIsChannel = o["kpIsChannel"].toBool(false);
+    p.kpChannel = o["kpChannel"].toString();
+    p.kp = o["kp"].toDouble(1);
+    p.kiIsChannel = o["kiIsChannel"].toBool(false);
+    p.kiChannel = o["kiChannel"].toString();
+    p.ki = o["ki"].toDouble(0);
+    p.kdIsChannel = o["kdIsChannel"].toBool(false);
+    p.kdChannel = o["kdChannel"].toString();
+    p.kd = o["kd"].toDouble(0);
+    p.feedForwardChannel = o["feedForward"].toString();
+    p.enableChannel = o["enable"].toString();
+    p.trackChannel = o["track"].toString();
+    p.resetChannel = o["reset"].toString();
+    p.outMin = o["outMin"].toDouble(0);
+    p.outMax = o["outMax"].toDouble(100);
+    p.iMin = o["iMin"].toDouble(0);
+    p.iMax = o["iMax"].toDouble(0);
+    p.derivativeFilter = o["derivativeFilter"].toDouble(0);
+    p.derivativeOnError = o["derivativeOnError"].toBool(false);
+    p.deadband = o["deadband"].toDouble(0);
+    p.active = o["active"].toBool(true);
+    return p;
+}
+
 QStringList TimerRow::inputChannels() const
 {
     QStringList out;
@@ -1192,6 +1447,127 @@ Table8x8Row Table8x8Row::fromTable4x4Json(const QJsonObject &o)
     return fromJson(o);
 }
 
+// ---- LookupTable (schema 26) ----
+
+// An axis: "type" is "default" for the input channel's own type and decimal
+// places, or the axis's own, with "decimals" beside it.
+QJsonObject TableAxis::toJson() const
+{
+    QJsonObject o;
+    o["channel"] = channel;
+    o["type"] = channelType ? QStringLiteral("default") : dataType;
+    if (!channelType)
+        o["decimals"] = decimalPlaces;
+    o["interp"] = interp;
+    o["sites"] = doublesToJson(sites);
+    return o;
+}
+
+TableAxis TableAxis::fromJson(const QJsonObject &o)
+{
+    TableAxis a;
+    a.channel = o["channel"].toString();
+    const QString type = o["type"].toString(QStringLiteral("default"));
+    a.channelType = type == QLatin1String("default");
+    if (!a.channelType)
+        a.dataType = type;
+    a.decimalPlaces = qBound(0, o["decimals"].toInt(0), TABLE_MAX_DPS);
+    a.interp = o["interp"].toBool(true);
+    a.sites = doublesFromJson(o["sites"].toArray());
+    return a;
+}
+
+QJsonObject LookupTable::toJson() const
+{
+    QJsonObject o;
+    o["axes"] = axes;
+    o["output"] = outputChannel;
+    o["dataType"] = dataType;
+    o["decimals"] = decimalPlaces;
+    o["x"] = x.toJson();
+    if (hasY())
+        o["y"] = y.toJson();
+    if (hasZ())
+        o["z"] = z.toJson();
+    o["values"] = doublesToJson(values);
+    o["active"] = active;
+    return o;
+}
+
+LookupTable LookupTable::fromJson(const QJsonObject &o)
+{
+    LookupTable t;
+    // Every axis a table has is written ("y" from 2, "z" at 3), so an "axes"
+    // without the axis it implies is the 1.2.11 test build's count, which took
+    // the output for an axis: its 2 is a 1-axis table and its 3 a 2-axis one.
+    int axes = qBound(1, o["axes"].toInt(1), 3);
+    if (axes == 3 && !o.contains(QStringLiteral("z")))
+        axes = 2;
+    else if (axes == 2 && !o.contains(QStringLiteral("y")))
+        axes = 1;
+    t.axes = axes;
+    t.outputChannel = o["output"].toString();
+    t.dataType = o["dataType"].toString(QStringLiteral("float"));
+    t.decimalPlaces = o["decimals"].toInt(0);
+    t.x = TableAxis::fromJson(o["x"].toObject());
+    if (t.hasY())
+        t.y = TableAxis::fromJson(o["y"].toObject());
+    if (t.hasZ())
+        t.z = TableAxis::fromJson(o["z"].toObject());
+    t.values = doublesFromJson(o["values"].toArray());
+    t.active = o["active"].toBool(true);
+    // Sites past the most any target takes are a file from a future build:
+    // keep the leading ones. The values are left alone, as an 8x8's are (the
+    // mapper reads the grid strided by the axes it is given).
+    for (TableAxis *a : {&t.x, &t.y, &t.z})
+        if (a->sites.size() > TABLE_MAX_SITES)
+            a->sites = a->sites.mid(0, TABLE_MAX_SITES);
+    return t;
+}
+
+// An older document's tables carry every site as a float, and nothing said
+// what type an axis was: they load as float axes showing their channel's
+// decimals, and adoptChannelTypes (lookup_table.h) puts an axis on Default
+// once the document's channels are known and every site fits the channel.
+LookupTable LookupTable::fromTable2x16(const Table2x16Row &t)
+{
+    LookupTable l;
+    l.axes = 1;
+    l.outputChannel = t.outputChannel;
+    l.dataType = t.dataType;
+    l.decimalPlaces = t.decimalPlaces;
+    l.x.channel = t.xChannel;
+    l.x.channelType = false;
+    l.x.dataType = QStringLiteral("float");
+    l.x.interp = t.xInterp;
+    l.x.sites = t.xSites;
+    l.values = t.outputs;
+    l.active = t.active;
+    return l;
+}
+
+LookupTable LookupTable::fromTable8x8(const Table8x8Row &t)
+{
+    LookupTable l;
+    l.axes = 2;
+    l.outputChannel = t.outputChannel;
+    l.dataType = t.dataType;
+    l.decimalPlaces = t.decimalPlaces;
+    l.x.channel = t.xChannel;
+    l.x.channelType = false;
+    l.x.dataType = QStringLiteral("float");
+    l.x.interp = t.xInterp;
+    l.x.sites = t.xSites;
+    l.y.channel = t.yChannel;
+    l.y.channelType = false;
+    l.y.dataType = QStringLiteral("float");
+    l.y.interp = t.yInterp;
+    l.y.sites = t.ySites;
+    l.values = t.outputs;
+    l.active = t.active;
+    return l;
+}
+
 // ---- Configuration ----
 
 // Fresh-document bus settings: every bus starts Off at 1M classic until the
@@ -1243,6 +1619,9 @@ void Configuration::setCapacity(const DeviceCapacity &capacity)
     const bool changed = !m_capacity.sameTarget(capacity) || m_capacity.label != capacity.label
                          || m_capacity.reported != capacity.reported;
     m_capacity = capacity;
+    // The device channels the lists offer follow the product (ChannelCatalog::
+    // setForCanTriple2): set every time, so the two can never disagree.
+    m_catalog.setForCanTriple2(m_capacity.isCanTriple2());
     if (!changed)
         return;
     // An edit: the target is written to the file, so a document whose target
@@ -1301,9 +1680,9 @@ void Configuration::clearContent()
     counterRows.clear();
     timerRows.clear();
     integratorRows.clear();
+    pidRows.clear();
     constantRows.clear();
-    table2x16Rows.clear();
-    table8x8Rows.clear();
+    tables.clear();
     comments.clear();
     retainedChannels.clear();
     // BOTH halves of the script, through the one door. A Get calls this before
@@ -1319,6 +1698,7 @@ void Configuration::clearContent()
     // after this call; a New document is sized like every firmware that has
     // never said otherwise.
     m_capacity = DeviceCapacity::builtIn();
+    m_catalog.setForCanTriple2(m_capacity.isCanTriple2());
     setDirty(false);
     emit documentReset();
 }
@@ -1844,6 +2224,31 @@ bool Configuration::setCommsPassword(const QString &password)
 // which a CAN Triple 2.0 from firmware 2.0.4 makes. The bump is for the same
 // guard: a build before it reads the section as a receive message of the
 // request's identifier and Sends a configuration that makes no request.
+// 25 -> 26: lookup tables of one kind ("tables": of 1, 2 or 3 axes, each axis
+// with a data type and decimal places of its own) in place of "tables2x16" and
+// "tables8x8", which load into it and are not written again. The bump is the
+// same guard: a build before it finds neither old key and opens the document
+// with no tables, silently. (The 1.2.11 test build of 2026-11-02 counted the
+// output as an axis, "axes" 2 and 3 for what is now 1 and 2; never released,
+// and its files read right all the same: LookupTable::fromJson.)
+// 26 -> 27: CommsSection::scriptSent ("scriptSent": a transmit message the
+// device script alone sends, on a CAN Triple 2.0 from firmware 2.0.12). The
+// bump is the guard again, in the direction Triggered earned v17's: a build
+// before it drops the key, reads the section as the Cyclic message it also
+// says it is, and Sends one that transmits on its period, continuously, where
+// the author meant it to go out only when the script sends it.
+// 27 -> 28: the gateway's functions of a CAN Triple 2.0 from firmware 2.1.0 —
+// transmit modes ("txMode": on a change, on an event, on receipt, and their
+// "tx*" keys), alive counters ("counter"), received identifiers under a mask
+// ("rxIdMask", "rxIdChannel"), the checksum rule's algorithms ("crcAlgorithm",
+// "crcWidth", "crcBitOffset", "crcNegate", "crcNibbles", "crcDataIds", the
+// "length" and "dataId" elements, 16-bit polynomials), vehicle sleep
+// ("sleepIdleMs") and diagnostic answers ("txMode" "onRequest" and its "diag"
+// object). The guard again: a build before it drops "txMode" and Sends
+// a message meant to go on a change, an event or a received frame as the
+// Cyclic one it also says it is, continuously; drops "counter" and Sends a
+// frame whose receiver sees a counter that never moves; and drops the rule's
+// keys and stamps a CRC-8 where a SUM was asked for — each silently.
 //
 // "targetCapacity" (the firmware capacity a document is sized against, written
 // only once a target has been chosen) deliberately did NOT bump this, and the
@@ -1857,7 +2262,7 @@ bool Configuration::setCommsPassword(const QString &password)
 // changed in meaning; only a sizing assumption is, and the older build
 // recomputes it. A bump would refuse every file this version saves to a 1.2.x
 // build for the sake of information that build cannot use.
-static constexpr int kConfigSchemaVersion = 25;
+static constexpr int kConfigSchemaVersion = 28;
 
 // The one accessor, so nothing outside this file has to hold a second copy of
 // the number. Communications templates stamp it into the file they write and
@@ -2281,18 +2686,31 @@ void Configuration::loadBody(const QJsonObject &root, int fileVersion)
     integratorRows.clear();
     for (const auto &v : root["integrators"].toArray())
         integratorRows.append(IntegratorRow::fromJson(v.toObject()));
+    // Schema 28: the PID controllers. A file without the key has none.
+    pidRows.clear();
+    for (const auto &v : root["pidControllers"].toArray())
+        pidRows.append(PidRow::fromJson(v.toObject()));
     constantRows.clear();
     for (const auto &v : root["constants"].toArray())
         constantRows.append(ConstantRow::fromJson(v.toObject()));
+    // Schema 26: one list, "tables". An older file's 2x16 and 8x8 rows load
+    // into it, the 2x16 first, as the engine ran them, and their axes are put
+    // on Default where the sites fit the channel (adoptChannelTypes, once the
+    // channels are known, at the end of this load). Every older key is read and
+    // appended rather than one picked, for the reason the 8x8's comment below
+    // gives; nothing this app writes holds an old key beside the new one.
+    tables.clear();
+    for (const auto &v : root["tables"].toArray())
+        tables.append(LookupTable::fromJson(v.toObject()));
+    const int firstMigrated = int(tables.size());
     // v13 renamed the key when the table widened 8 -> 16 sites; pre-v13 files
     // still carry "tables2x8" and load unchanged (their 8 sites simply leave
     // the wider row half empty).
-    table2x16Rows.clear();
     const QJsonArray tables2x16Json = root.contains(QStringLiteral("tables2x16"))
                                           ? root["tables2x16"].toArray()
                                           : root["tables2x8"].toArray();
     for (const auto &v : tables2x16Json)
-        table2x16Rows.append(Table2x16Row::fromJson(v.toObject()));
+        tables.append(LookupTable::fromTable2x16(Table2x16Row::fromJson(v.toObject())));
     // v12 widened the two-axis table 4x4 -> 8x8 and renamed its key. A
     // schema-11 file's "tables4x4" entries are migrated into the top-left of an
     // 8x8 (counts carry over, sites and outputs copy, the remaining sites are
@@ -2306,11 +2724,13 @@ void Configuration::loadBody(const QJsonObject &root, int fileVersion)
     // hand-merge, or anything written by a build that emitted both) would load
     // the empty array and drop every table silently. Appending cannot lose one.
     // Nothing this app writes contains both keys.
-    table8x8Rows.clear();
     for (const auto &v : root["tables8x8"].toArray())
-        table8x8Rows.append(Table8x8Row::fromJson(v.toObject()));
+        tables.append(LookupTable::fromTable8x8(Table8x8Row::fromJson(v.toObject())));
     for (const auto &v : root["tables4x4"].toArray())
-        table8x8Rows.append(Table8x8Row::fromTable4x4Json(v.toObject()));
+        tables.append(LookupTable::fromTable8x8(Table8x8Row::fromTable4x4Json(v.toObject())));
+    // Only the tables that came in under an old key: an axis this schema saved
+    // as float was chosen so, and stays.
+    adoptChannelTypes(*this, firstMigrated);
     comments = root["comments"].toString();
     // Phase 4: absent in every older file, where no channel was kept.
     retainedChannels.clear();
@@ -2342,6 +2762,7 @@ void Configuration::loadBody(const QJsonObject &root, int fileVersion)
     m_capacity = DeviceCapacity::fromJson(root["targetCapacity"].toObject(), &target)
                      ? target
                      : DeviceCapacity::builtIn();
+    m_catalog.setForCanTriple2(m_capacity.isCanTriple2());
     // v8. Absent in every older file, and absent is right: a pre-v8 document had
     // no access passwords, so the default set says exactly what was true of it.
     // A migrated read-protected file lands here too, which is where its old lock
@@ -2434,21 +2855,24 @@ QJsonObject Configuration::buildBody() const
     for (const IntegratorRow &g : integratorRows)
         integrators.append(g.toJson());
     root["integrators"] = integrators;
+    // Only when there are some, so a document without them reads as it did.
+    if (!pidRows.isEmpty()) {
+        QJsonArray pids;
+        for (const PidRow &p : pidRows)
+            pids.append(p.toJson());
+        root["pidControllers"] = pids;
+    }
     QJsonArray constants;
     for (const ConstantRow &c : constantRows)
         constants.append(c.toJson());
     root["constants"] = constants;
-    QJsonArray tables2x16;
-    for (const Table2x16Row &t : table2x16Rows)
-        tables2x16.append(t.toJson());
-    root["tables2x16"] = tables2x16;
-    // The new key only. "tables4x4" is read on load and never written again —
-    // writing both would give a file two generations of the same table and no
-    // rule about which one wins when they disagree.
-    QJsonArray tables8x8;
-    for (const Table8x8Row &t : table8x8Rows)
-        tables8x8.append(t.toJson());
-    root["tables8x8"] = tables8x8;
+    // The new key only. "tables2x16", "tables8x8" and "tables4x4" are read on
+    // load and never written again — writing both generations would give a
+    // file two copies of a table and no rule about which one wins.
+    QJsonArray lookupTables;
+    for (const LookupTable &t : tables)
+        lookupTables.append(t.toJson());
+    root["tables"] = lookupTables;
     root["configTitle"] = m_configTitle;
     root["comments"] = comments;
     // Written only when some channel is kept, so every existing .ct3 stays
@@ -2786,6 +3210,13 @@ int renameChannelRefs(CommsSection &section, const QString &oldName, const QStri
     // index. Miss it and the message quietly stops transmitting: the condition
     // still exists, but nothing answers to the name the section remembers.
     updated += renameRef(section.transmitCondition, oldName, newName);
+    // And the channels the gateway's functions tell (2.1.0): an alive counter's
+    // value and a masked receive's identifier.
+    updated += renameRef(section.counterChannel, oldName, newName);
+    updated += renameRef(section.rxIdChannel, oldName, newName);
+    updated += renameRef(section.diagCountChannel, oldName, newName);
+    for (CommsChannelRow &row : section.udsRequestRows)
+        updated += renameRef(row.channelName, oldName, newName);
     for (CommsChannelRow &row : section.rows)
         updated += renameRef(row.channelName, oldName, newName);
     for (CompoundIdentifier &ident : section.identifiers)
@@ -2870,6 +3301,24 @@ int renameChannelRefs(QList<TimerRow> &rows, const QString &oldName, const QStri
     return updated;
 }
 
+int renameChannelRefs(QList<PidRow> &rows, const QString &oldName, const QString &newName)
+{
+    int updated = 0;
+    for (PidRow &p : rows) {
+        updated += renameRef(p.outputChannel, oldName, newName);
+        updated += renameRef(p.measureChannel, oldName, newName);
+        updated += renameRef(p.setpointChannel, oldName, newName);
+        updated += renameRef(p.kpChannel, oldName, newName);
+        updated += renameRef(p.kiChannel, oldName, newName);
+        updated += renameRef(p.kdChannel, oldName, newName);
+        updated += renameRef(p.feedForwardChannel, oldName, newName);
+        updated += renameRef(p.enableChannel, oldName, newName);
+        updated += renameRef(p.trackChannel, oldName, newName);
+        updated += renameRef(p.resetChannel, oldName, newName);
+    }
+    return updated;
+}
+
 int renameChannelRefs(QList<IntegratorRow> &rows, const QString &oldName, const QString &newName)
 {
     int updated = 0;
@@ -2890,23 +3339,17 @@ int renameChannelRefs(QList<ConstantRow> &rows, const QString &oldName, const QS
     return updated;
 }
 
-int renameChannelRefs(QList<Table2x16Row> &rows, const QString &oldName, const QString &newName)
+int renameChannelRefs(QList<LookupTable> &rows, const QString &oldName, const QString &newName)
 {
     int updated = 0;
-    for (Table2x16Row &t : rows) {
+    for (LookupTable &t : rows) {
         updated += renameRef(t.outputChannel, oldName, newName);
-        updated += renameRef(t.xChannel, oldName, newName);
-    }
-    return updated;
-}
-
-int renameChannelRefs(QList<Table8x8Row> &rows, const QString &oldName, const QString &newName)
-{
-    int updated = 0;
-    for (Table8x8Row &t : rows) {
-        updated += renameRef(t.outputChannel, oldName, newName);
-        updated += renameRef(t.xChannel, oldName, newName);
-        updated += renameRef(t.yChannel, oldName, newName);
+        updated += renameRef(t.x.channel, oldName, newName);
+        // A table with fewer axes keeps no Y or Z input, but a field left from
+        // a larger past is still a name: kept in step, it means the same if
+        // the table grows again.
+        updated += renameRef(t.y.channel, oldName, newName);
+        updated += renameRef(t.z.channel, oldName, newName);
     }
     return updated;
 }
@@ -2952,9 +3395,9 @@ int Configuration::renameChannelReferences(const QString &oldName, const QString
     updated += renameChannelRefs(counterRows, oldName, newName);
     updated += renameChannelRefs(timerRows, oldName, newName);
     updated += renameChannelRefs(integratorRows, oldName, newName);
+    updated += renameChannelRefs(pidRows, oldName, newName);
     updated += renameChannelRefs(constantRows, oldName, newName);
-    updated += renameChannelRefs(table2x16Rows, oldName, newName);
-    updated += renameChannelRefs(table8x8Rows, oldName, newName);
+    updated += renameChannelRefs(tables, oldName, newName);
     // A kept channel stays kept under its new name.
     for (QString &kept : retainedChannels)
         if (kept.trimmed().compare(oldName.trimmed(), Qt::CaseInsensitive) == 0) {
@@ -3015,6 +3458,12 @@ int Configuration::renameMessageReferences(int bus, const QString &oldName, cons
         for (CounterSource *src : {&c.upSource, &c.downSource, &c.resetSource, &c.enableSource})
             if (src->isMessage())
                 updated += renameMessageRef(src->messageBus, src->message, bus, oldName, newName);
+    // A message forwarded on receipt names its receive message the same way,
+    // and is walked whatever its mode, for the counters' reason.
+    for (BusConfig &b : this->bus)
+        for (CommsSection &s : b.sections)
+            if (!s.txSourceMessage.isEmpty())
+                updated += renameMessageRef(s.txSourceBus, s.txSourceMessage, bus, oldName, newName);
     if (updated > 0)
         setDirty();
     return updated;
@@ -3059,9 +3508,9 @@ void Configuration::copyContentTo(Configuration &target) const
     target.counterRows = counterRows;
     target.timerRows = timerRows;
     target.integratorRows = integratorRows;
+    target.pidRows = pidRows;
     target.constantRows = constantRows;
-    target.table2x16Rows = table2x16Rows;
-    target.table8x8Rows = table8x8Rows;
+    target.tables = tables;
     target.comments = comments;
     target.retainedChannels = retainedChannels;
     // BOTH halves, in one call. Copying only the source is the mistake this
@@ -3646,6 +4095,18 @@ QStringList Configuration::generatedChannelNames() const
             if (s.isCrc8() && !s.crcChannel.isEmpty()
                 && !names.contains(s.crcChannel, Qt::CaseInsensitive))
                 names.append(s.crcChannel);
+            // So does an alive counter its value, and a masked receive the
+            // identifier it matched (2.1.0): the unit writes both.
+            if (s.isTransmit() && s.counterEnabled && !s.counterChannel.isEmpty()
+                && !names.contains(s.counterChannel, Qt::CaseInsensitive))
+                names.append(s.counterChannel);
+            if (s.isReceive() && s.rxMasked && !s.rxIdChannel.isEmpty()
+                && !names.contains(s.rxIdChannel, Qt::CaseInsensitive))
+                names.append(s.rxIdChannel);
+            // And a diagnostic answer its count of answers.
+            if (s.isDiagAnswer() && !s.diagCountChannel.isEmpty()
+                && !names.contains(s.diagCountChannel, Qt::CaseInsensitive))
+                names.append(s.diagCountChannel);
         }
     for (const MathRow &m : mathRows)
         if (m.active && !m.destChannel.isEmpty() && !names.contains(m.destChannel, Qt::CaseInsensitive))
@@ -3666,17 +4127,17 @@ QStringList Configuration::generatedChannelNames() const
         if (g.active && !g.outputChannel.isEmpty()
             && !names.contains(g.outputChannel, Qt::CaseInsensitive))
             names.append(g.outputChannel);
+    for (const PidRow &p : pidRows)
+        if (p.active && !p.outputChannel.isEmpty()
+            && !names.contains(p.outputChannel, Qt::CaseInsensitive))
+            names.append(p.outputChannel);
     for (const ConstantRow &c : constantRows)
         if (c.active && !c.name.isEmpty() && !names.contains(c.name, Qt::CaseInsensitive))
             names.append(c.name);
     // A table only generates its output when it has sites — the mapper skips an
     // empty table, so an empty table's output is NOT generated on the device.
-    for (const Table2x16Row &t : table2x16Rows)
-        if (t.active && !t.xSites.isEmpty() && !t.outputChannel.isEmpty()
-            && !names.contains(t.outputChannel, Qt::CaseInsensitive))
-            names.append(t.outputChannel);
-    for (const Table8x8Row &t : table8x8Rows)
-        if (t.active && !t.xSites.isEmpty() && !t.ySites.isEmpty() && !t.outputChannel.isEmpty()
+    for (const LookupTable &t : tables)
+        if (t.active && t.xCount() > 0 && t.yCount() > 0 && !t.outputChannel.isEmpty()
             && !names.contains(t.outputChannel, Qt::CaseInsensitive))
             names.append(t.outputChannel);
     return names;

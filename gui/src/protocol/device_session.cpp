@@ -959,6 +959,150 @@ bool readUsbMode(DeviceLink *link, UsbModeInfo *out, QString *error)
     return true;
 }
 
+bool parseEventLogPage(const QByteArray &payload, EventLogHeader *header,
+                       QList<EventRecord> *records)
+{
+    if (payload.size() < int(sizeof(EventLogHeader))
+        || (payload.size() - int(sizeof(EventLogHeader))) % int(sizeof(EventRecord)) != 0)
+        return false;
+    std::memcpy(header, payload.constData(), sizeof(EventLogHeader));
+    for (int at = int(sizeof(EventLogHeader)); at < payload.size(); at += int(sizeof(EventRecord))) {
+        EventRecord r;
+        std::memcpy(&r, payload.constData() + at, sizeof(r));
+        records->append(r);
+    }
+    return true;
+}
+
+bool readEventLog(DeviceLink *link, EventLogState *out, QString *error)
+{
+    if (!link || !out)
+        return false;
+    *out = EventLogState{};
+    // A page at a time, oldest first, until the unit has given every record it
+    // held when the first page was asked for (one logged meanwhile waits for
+    // the next read).
+    for (;;) {
+        const quint16 first = quint16(out->records.size());
+        QByteArray request;
+        request.append(char(first & 0xFF));
+        request.append(char(first >> 8));
+        request.append(char(EVLOG_READ_MAX));
+        QByteArray resp;
+        quint8 code = 0;
+        if (!link->requestSync(CMD_READ_EVENT_LOG, request, &resp, error,
+                               DeviceLink::kDefaultTimeoutMs, DeviceLink::kDefaultRetries, &code)) {
+            if (first == 0 && unsupported(code)) {
+                if (error)
+                    error->clear();
+                return true; // a unit that keeps no log: not an error
+            }
+            return false;
+        }
+        EventLogHeader header{};
+        QList<EventRecord> page;
+        if (!parseEventLogPage(resp, &header, &page) || header.first != first) {
+            if (error)
+                *error = QStringLiteral("The unit's event log is in a form this Device Manager "
+                                        "does not read. A newer Device Manager is needed.");
+            return false;
+        }
+        if (first == 0)
+            out->header = header;
+        out->records.append(page);
+        if (page.isEmpty() || out->records.size() >= int(out->header.held))
+            break;
+    }
+    out->supported = true;
+    return true;
+}
+
+bool clearEventLog(DeviceLink *link, QString *error, quint8 *errCode)
+{
+    if (!link)
+        return false;
+    quint8 code = 0;
+    const bool ok = link->requestSync(CMD_CLEAR_EVENT_LOG, QByteArray(), nullptr, error,
+                                      DeviceLink::kDefaultTimeoutMs, DeviceLink::kDefaultRetries,
+                                      &code);
+    if (errCode)
+        *errCode = ok ? quint8(ERR_OK) : code;
+    return ok;
+}
+
+namespace {
+
+QString versionText(quint16 v)
+{
+    return QStringLiteral("%1.%2.%3").arg(v >> 12).arg((v >> 6) & 0x3F).arg(v & 0x3F);
+}
+
+QString resetText(quint16 reason)
+{
+    switch (reason) {
+    case RESET_REASON_POWER_ON: return QStringLiteral("power on");
+    case RESET_REASON_BROWNOUT: return QStringLiteral("the supply dipped too low (brownout)");
+    case RESET_REASON_NRST: return QStringLiteral("the reset pin");
+    case RESET_REASON_SOFTWARE: return QStringLiteral("a restart asked for (an update, a command)");
+    case RESET_REASON_IWDG: return QStringLiteral("the watchdog (the firmware stopped responding)");
+    case RESET_REASON_WWDG: return QStringLiteral("the window watchdog");
+    case RESET_REASON_LOW_POWER: return QStringLiteral("a low-power reset");
+    default: return QStringLiteral("not known");
+    }
+}
+
+} // namespace
+
+QString eventLogWhat(const EventRecord &r)
+{
+    const QString bus = QStringLiteral("CAN %1").arg(r.bus);
+    switch (r.kind) {
+    case 0: return QStringLiteral("(lost: power was cut while it was written)");
+    case EVLOG_START: return QStringLiteral("Started");
+    case EVLOG_CLEARED: return QStringLiteral("Log cleared");
+    case EVLOG_FIRMWARE: return QStringLiteral("New firmware's first start");
+    case EVLOG_CONFIG_SAVED: return QStringLiteral("Configuration saved");
+    case EVLOG_CONFIG_REFUSED: return QStringLiteral("Stored configuration not loaded");
+    case EVLOG_BUS_OFF: return bus + QStringLiteral(" went bus-off");
+    case EVLOG_ERROR_PASSIVE: return bus + QStringLiteral(" went error passive");
+    case EVLOG_SUPPLY_LOW: return QStringLiteral("Supply dipped");
+    case EVLOG_SUPPLY_RESTORED: return QStringLiteral("Supply back");
+    case EVLOG_SCRIPT_FAULT: return QStringLiteral("Device script stopped on a fault");
+    case EVLOG_ASLEEP: return QStringLiteral("Asleep (every watched bus quiet)");
+    case EVLOG_AWAKE: return QStringLiteral("Awake");
+    default: return QStringLiteral("Event %1").arg(r.kind);
+    }
+}
+
+QString eventLogDetail(const EventRecord &r)
+{
+    const auto volts = [](quint16 tenMv) {
+        return QStringLiteral("%1 V").arg(tenMv / 100.0, 0, 'f', 2);
+    };
+    switch (r.kind) {
+    case EVLOG_START: return resetText(r.detail);
+    case EVLOG_CLEARED:
+    case EVLOG_FIRMWARE: return QStringLiteral("firmware %1").arg(versionText(r.detail));
+    case EVLOG_CONFIG_SAVED: return QStringLiteral("version %1").arg(r.detail);
+    case EVLOG_CONFIG_REFUSED:
+        return r.detail == CONFIG_STATUS_WRONG_DEVICE ? QStringLiteral("it belongs to another unit")
+               : r.detail == CONFIG_STATUS_NO_ROOM
+                   ? QStringLiteral("it needs more of the unit's memory than this firmware has")
+                   : QStringLiteral("status %1").arg(r.detail);
+    case EVLOG_BUS_OFF:
+        return r.detail <= 1 ? QString()
+                             : QStringLiteral("%1 times since the last record").arg(r.detail);
+    case EVLOG_ERROR_PASSIVE:
+        return QStringLiteral("transmit errors %1, receive errors %2")
+            .arg(r.detail >> 8)
+            .arg(r.detail & 0xFF);
+    case EVLOG_SUPPLY_LOW: return QStringLiteral("to %1").arg(volts(r.detail));
+    case EVLOG_SUPPLY_RESTORED: return QStringLiteral("it went as low as %1").arg(volts(r.detail));
+    case EVLOG_SCRIPT_FAULT: return QStringLiteral("fault %1").arg(r.detail);
+    default: return QString();
+    }
+}
+
 bool setUsbMode(DeviceLink *link, quint8 mode, bool store, QString *error, quint8 *errCode)
 {
     if (!link)

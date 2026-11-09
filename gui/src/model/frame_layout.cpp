@@ -39,16 +39,31 @@ bool blocks(const CommsSection &section, LayoutClash::Kind kind)
     return true;
 }
 
-// The bits the CRC8 stamp covers — the whole byte, because the stamp writes a
-// whole byte whatever the channels around it are doing.
-QList<int> crcBitPositions(const CommsSection &section)
+// A field the device writes after the channels (the checksum, the alive
+// counter), walked as a channel of the same place and width would be: the
+// device packs both through the walk it packs channels with.
+QList<int> fieldBitPositions(int startBit, int bits, SectionAlignment alignment)
 {
-    QList<int> bits;
-    if (!section.isCrc8())
-        return bits;
-    for (int b = 0; b < 8; ++b)
-        bits.append(section.crcByteLocation * 8 + b);
-    return bits;
+    CommsChannelRow row;
+    row.channelName = QStringLiteral("field");
+    row.startBit = startBit;
+    row.bitLength = bits;
+    row.dbcType = int(DbcType::Unsigned);
+    return rowBitPositions(row, alignment);
+}
+
+// The bits the CRC8 stamp covers — the whole byte for a CRC-8 at a byte,
+// because the stamp writes a whole byte whatever the channels around it are
+// doing; from the checksum rule, its own width and place.
+QList<int> crcBitPositions(const CommsSection &section) { return checksumBitPositions(section); }
+
+std::bitset<MAX_FRAME_BITS> bitsetOf(const QList<int> &positions)
+{
+    std::bitset<MAX_FRAME_BITS> set;
+    for (int pos : positions)
+        if (pos >= 0 && pos < MAX_FRAME_BITS)
+            set.set(std::size_t(pos));
+    return set;
 }
 
 // One frame variant: a set of rows that really do share a frame, plus the
@@ -110,10 +125,7 @@ void clashesIn(const CommsSection &section, const QList<CommsChannelRow> &rows, 
 
     // Channel vs the CRC8 stamp.
     if (section.isCrc8()) {
-        std::bitset<MAX_FRAME_BITS> crc;
-        for (int pos : crcBitPositions(section))
-            if (pos >= 0 && pos < MAX_FRAME_BITS)
-                crc.set(std::size_t(pos));
+        const std::bitset<MAX_FRAME_BITS> crc = bitsetOf(crcBitPositions(section));
         for (const Placed &p : placed) {
             if ((p.bits & crc).none())
                 continue;
@@ -125,9 +137,43 @@ void clashesIn(const CommsSection &section, const QList<CommsChannelRow> &rows, 
             out->append(clash);
         }
     }
+
+    // Channel vs the alive counter, which is written after the channels too.
+    const std::bitset<MAX_FRAME_BITS> counter = bitsetOf(counterBitPositions(section));
+    if (counter.any()) {
+        for (const Placed &p : placed) {
+            if ((p.bits & counter).none())
+                continue;
+            LayoutClash clash;
+            clash.kind = LayoutClash::ChannelCounter;
+            clash.channel = p.channel;
+            clash.identifierIndex = identifierIndex;
+            clash.blocking = blocks(section, clash.kind);
+            out->append(clash);
+        }
+    }
 }
 
 } // namespace
+
+QList<int> checksumBitPositions(const CommsSection &section)
+{
+    if (!section.isCrc8())
+        return {};
+    const int width = section.crcAlgorithm == CHKALGO_CRC ? (section.crcWidth > 8 ? 16 : 8)
+                                                          : qBound(4, section.crcWidth, 16);
+    return fieldBitPositions(section.crcByteLocation * 8 + qBound(0, section.crcBitOffset, 7),
+                             width, section.alignment);
+}
+
+QList<int> counterBitPositions(const CommsSection &section)
+{
+    if (!section.isTransmit() || !section.counterEnabled)
+        return {};
+    return fieldBitPositions(section.counterStartBit,
+                             qBound(1, section.counterBits, MSGOPT_COUNTER_BITS_MAX),
+                             section.alignment);
+}
 
 QList<int> identifierBitPositions(const CompoundIdentifier &ident)
 {
@@ -160,6 +206,12 @@ QHash<int, QString> reservedBits(const CommsSection &section, int identifierInde
         for (int pos : crcBitPositions(section))
             reserved.insert(pos, why);
     }
+    // The alive counter (2.1.0), which the checksum is stamped after.
+    const QString counterWhy =
+        QCoreApplication::translate("ct::FrameLayout", "the alive counter is written here");
+    for (int pos : counterBitPositions(section))
+        if (!reserved.contains(pos))
+            reserved.insert(pos, counterWhy);
     return reserved;
 }
 
@@ -189,6 +241,17 @@ QString LayoutClash::message() const
                    "'%1' sits in the byte the CRC8 is stamped into — the stamp overwrites "
                    "those bits in every frame")
             .arg(channel);
+    case ChannelCounter:
+        return QCoreApplication::translate(
+                   "ct::FrameLayout",
+                   "'%1' sits under the alive counter — the counter is written after the "
+                   "channels and replaces those bits in every frame")
+            .arg(channel);
+    case CounterCrc:
+        return QCoreApplication::translate(
+            "ct::FrameLayout",
+            "the alive counter and the checksum overlap — the checksum is stamped last and "
+            "overwrites the counter in every frame");
     }
     return {};
 }
@@ -198,6 +261,15 @@ QList<LayoutClash> findLayoutClashes(const CommsSection &section)
     QList<LayoutClash> clashes;
     if (section.isRelay() || section.device == SectionDevice::Off)
         return clashes; // carries no channels the device reads or writes
+
+    // The counter under the checksum, once for the section: both are in every
+    // frame it sends, whichever variant.
+    if ((bitsetOf(counterBitPositions(section)) & bitsetOf(crcBitPositions(section))).any()) {
+        LayoutClash clash;
+        clash.kind = LayoutClash::CounterCrc;
+        clash.blocking = true;
+        clashes.append(clash);
+    }
 
     if (section.compound) {
         for (int i = 0; i < section.identifiers.size(); ++i) {

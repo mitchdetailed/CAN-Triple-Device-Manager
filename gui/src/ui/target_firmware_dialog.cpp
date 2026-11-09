@@ -1,6 +1,7 @@
 #include "target_firmware_dialog.h"
 #include "theme.h"
 
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -12,9 +13,12 @@
 #include <QTableWidget>
 #include <QVBoxLayout>
 
+#include "../model/bundled_firmware.h"
 #include "../model/configuration.h"
 #include "../model/device_mapper.h"
 #include "../model/plan_budget.h"
+#include "../model/target_features.h"
+#include "../model/unit_target.h"
 #include "../model/user_paths.h"
 #include "../protocol/device_link.h"
 #include "../protocol/device_session.h"
@@ -43,21 +47,45 @@ TargetFirmwareDialog::TargetFirmwareDialog(Configuration *config, DeviceLink *li
     : QDialog(parent)
     , m_config(config)
     , m_link(link)
+    , m_map([](const Configuration &c) { return mapToDevice(c); })
 {
     setWindowTitle(tr("Target Firmware"));
     setMinimumWidth(520);
 
     auto *intro = new QLabel(
         tr("The firmware this configuration is sized against decides how many of each "
-           "item it may hold and which Calculations are offered. Take the numbers from "
-           "the connected device, from a firmware image you are about to install, or "
-           "use this program's built-in numbers (what every firmware before 1.0.10 "
-           "holds)."),
+           "item it may hold, which Calculations are offered, and which of the CAN Triple "
+           "2.0's features it may use. Make it for a CAN Triple 2.0 or an original CAN "
+           "Triple, as the firmware installed with this Device Manager; or take the numbers "
+           "from the connected device, from a firmware image you are about to install, or use "
+           "this program's built-in numbers (what every firmware before 1.0.10 holds)."),
         this);
     intro->setWordWrap(true);
 
     m_targetLabel = new QLabel(this);
     m_targetLabel->setWordWrap(true);
+
+    // The two products, each as the firmware this Manager installs: what File >
+    // New makes a document for. A product whose firmware is not beside the
+    // program (a build no installer ran) says so when clicked.
+    auto *products = new QHBoxLayout;
+    products->addWidget(new QLabel(tr("Make it for:"), this));
+    for (const BoardFamily family : {BoardFamily::CanTriple2, BoardFamily::CanTriple}) {
+        QString why;
+        const std::optional<BundledTarget> bundled = bundledTarget(family, &why);
+        QString text = boardFamilyName(family);
+        if (bundled)
+            text += tr(" (firmware %1)").arg(bundled->version);
+        else if (family == BoardFamily::CanTriple)
+            text += tr(" (built-in numbers)");
+        auto *button = new QPushButton(text, this);
+        button->setToolTip(bundled ? tr("The firmware installed with this Device Manager: %1")
+                                         .arg(QDir::toNativeSeparators(bundled->path))
+                                   : why);
+        connect(button, &QPushButton::clicked, this, [this, family]() { useProduct(family); });
+        products->addWidget(button);
+    }
+    products->addStretch(1);
 
     // One row per table, then the retained values: not a table, but a limit
     // the target sets all the same.
@@ -86,6 +114,7 @@ TargetFirmwareDialog::TargetFirmwareDialog(Configuration *config, DeviceLink *li
     auto *layout = new QVBoxLayout(this);
     layout->addWidget(intro);
     layout->addWidget(m_targetLabel);
+    layout->addLayout(products);
     layout->addWidget(m_table, 1);
     layout->addLayout(buttons);
 
@@ -98,6 +127,26 @@ TargetFirmwareDialog::TargetFirmwareDialog(Configuration *config, DeviceLink *li
     connect(m_link, &DeviceLink::disconnected, this, &TargetFirmwareDialog::refresh);
 
     refresh();
+}
+
+void TargetFirmwareDialog::setMapping(std::function<MappingResult(const Configuration &)> map)
+{
+    if (map)
+        m_map = std::move(map);
+}
+
+void TargetFirmwareDialog::useProduct(BoardFamily family)
+{
+    QString why;
+    const std::optional<DeviceCapacity> target = productTarget(family, &why);
+    if (!target) {
+        QMessageBox::information(this, windowTitle(),
+                                 why + QLatin1Char(' ')
+                                     + tr("Use Connected Device with one on the cable, or "
+                                          "Choose Firmware Image… for its .ctf file."));
+        return;
+    }
+    apply(*target);
 }
 
 void TargetFirmwareDialog::useConnectedDevice()
@@ -124,6 +173,13 @@ void TargetFirmwareDialog::useConnectedDevice()
     } else {
         capacity.label = tr("device on %1").arg(m_link->portName());
     }
+    // Which firmware that is, for the target's name: the hardware report says
+    // without the Get password. A unit without the report (an old CAN Triple)
+    // leaves it unsaid.
+    DeviceHardware hardware;
+    QString hardwareError;
+    if (device_session::readHardware(m_link, &hardware, &hardwareError))
+        capacity.firmware = hardware.firmwareVersionText();
     apply(capacity);
 }
 
@@ -153,6 +209,7 @@ void TargetFirmwareDialog::useFirmwareImage()
         capacity.label =
             tr("%1 (firmware %2 — built-in numbers)").arg(name, image->versionString());
     }
+    capacity.firmware = image->versionString();
     apply(capacity);
 }
 
@@ -161,33 +218,53 @@ void TargetFirmwareDialog::useBuiltIn()
     apply(DeviceCapacity::builtIn());
 }
 
-void TargetFirmwareDialog::apply(const DeviceCapacity &capacity)
+bool TargetFirmwareDialog::apply(const DeviceCapacity &capacity)
 {
+    // A target the document would no longer run or fit on is allowed — it is
+    // how a document is brought down to a smaller variant, or from a CAN Triple
+    // 2.0 to the original — but never silently. It is judged on a copy as a
+    // Send to such a unit would judge it, the validation and then the mapper,
+    // and what only the new target refuses is listed before anything changes.
+    const UnitTargetCheck check = checkTargetChange(*m_config, capacity, m_map);
+    if (!check.problems.isEmpty()) {
+        constexpr int kShown = 8;
+        QString items;
+        for (const QString &line : check.problems.mid(0, kShown))
+            items += QStringLiteral("<li>%1</li>").arg(line.toHtmlEscaped());
+        const int more = int(check.problems.size()) - kShown;
+        QMessageBox box(QMessageBox::Warning, windowTitle(),
+                        tr("<p>This configuration uses things <b>%1</b> can't run or fit:</p>"
+                           "<ul>%2</ul>%3")
+                            .arg(targetSummary(capacity).toHtmlEscaped(), items,
+                                 more > 0 ? tr("<p>…and %1 more.</p>").arg(more) : QString()),
+                        QMessageBox::NoButton, this);
+        box.setInformativeText(tr("Change the target anyway? They stay in the configuration, and "
+                                  "File > Check Channels lists them until they are changed or "
+                                  "removed."));
+        QPushButton *change = box.addButton(tr("Change Target"), QMessageBox::AcceptRole);
+        box.addButton(QMessageBox::Cancel);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() != change)
+            return false;
+    }
     m_config->setCapacity(capacity);
     refresh();
-    // A target the document no longer fits is allowed — it is how a document
-    // is brought down to a smaller variant — but it must not be silent. The
-    // mapper is the authority on what fits (it stops filling a table at the
-    // ceiling and names the row), so ask it rather than count rows here.
-    const MappingResult mapped = mapToDevice(*m_config);
-    if (!mapped.ok()) {
-        QMessageBox::warning(this, windowTitle(),
-                             tr("This configuration does not fit the chosen target: the mapping "
-                                "reports %1 problem(s). File > Check Channels lists them; the "
-                                "target has been applied so you can reduce the configuration "
-                                "to it.")
-                                 .arg(mapped.errors.size()));
-    }
+    return true;
 }
 
 void TargetFirmwareDialog::refresh()
 {
     const DeviceCapacity &cap = m_config->capacity();
+    const QString product = targetProductName(cap).toHtmlEscaped();
     m_targetLabel->setText(
         cap.reported
-            ? tr("<b>Target:</b> %1 (configuration store v%2)").arg(cap.label.toHtmlEscaped()).arg(cap.storeVersion)
-            : tr("<b>Target:</b> this program's built-in numbers (configuration store v%1) — "
+            ? tr("<b>Target:</b> %1 — %2 (configuration store v%3)")
+                  .arg(product, cap.label.toHtmlEscaped())
+                  .arg(cap.storeVersion)
+            : tr("<b>Target:</b> %1 — this program's built-in numbers (configuration store v%2), "
                  "no firmware chosen")
+                  .arg(product)
                   .arg(cap.storeVersion));
     m_deviceButton->setEnabled(m_link->isOpen());
 
@@ -197,10 +274,18 @@ void TargetFirmwareDialog::refresh()
     // table up to its ceiling, as far as its rooms go: the rooms get three
     // rows of their own, after the retained values.
     const bool plan = cap.plansTables();
-    const int tableRows = int(sizeof(kRows) / sizeof(kRows[0]));
+    // The lookup tables as the target keeps them: on a CAN Triple 2.0 from
+    // 2.0.12, which takes every table in one shape-free form, the tables and the
+    // chunks their numbers are in, in place of the 2x16 and 8x8 it is never sent.
+    QVector<DeviceTable> rows(std::begin(kRows), std::end(kRows));
+    if (cap.flexibleTables()) {
+        rows[rows.indexOf(DeviceTable::Tables2x16Def)] = DeviceTable::TableDefs;
+        rows[rows.indexOf(DeviceTable::Tables8x8Def)] = DeviceTable::TableData;
+    }
+    const int tableRows = int(rows.size());
     m_table->setRowCount(tableRows + 1 + (plan ? 3 : 0));
     for (int r = 0; r < tableRows; ++r) {
-        const DeviceTable table = kRows[r];
+        const DeviceTable table = rows[r];
         const int holds = cap.limitOf(table);
         const int uses = int(table) < used.size() ? used[int(table)] : 0;
         auto *name = new QTableWidgetItem(deviceTableName(table));
@@ -290,7 +375,7 @@ void TargetFirmwareDialog::refresh()
                  : tr("The memory the unit runs the configuration in: each table's working "
                       "state, and a link for every channel a calculation reads or writes."),
              cap.plan.arenaBytes,
-             cap.arenaWithReferences(cost.arenaBytes, references, planUdsBytes(mapped.tables)),
+             cap.arenaWithReferences(cost.arenaBytes, references, planBufferBytes(mapped.tables)),
              cost.costed},
             {tr("names (bytes)"),
              tr("The room for the names of messages, channels and relays, and on a unit that "

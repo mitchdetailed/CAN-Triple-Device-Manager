@@ -45,6 +45,13 @@ struct UnitTargetCheck {
 UnitTargetCheck checkUnitTarget(const Configuration &config, const DeviceCapacity &unit,
                                 const std::function<MappingResult(const Configuration &)> &map);
 
+// A change of the document's own target (File > Target Firmware): the same
+// judgement, with the new target where the unit stands. `problems` are what the
+// document uses that the new target cannot run or fit, `changes` what comes out
+// differently there. A move up to a target that does more finds neither.
+UnitTargetCheck checkTargetChange(const Configuration &config, const DeviceCapacity &to,
+                                  const std::function<MappingResult(const Configuration &)> &map);
+
 // A target as the Target Firmware window names it: its label ("device on
 // COM43", "can-triple-2.0.0.ctf (firmware 2.0.0)"), or this program's built-in
 // numbers when no firmware was chosen.

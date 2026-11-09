@@ -13,6 +13,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocale>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
@@ -31,6 +32,7 @@
 #include "../model/channel_catalog.h"
 #include "../model/device_mapper.h" // MAX_TX_MUX_IDS: the variants a transmitted message carries
 #include "../model/frame_layout.h"
+#include "../model/target_features.h"
 #include "../protocol/wire_structs.h" // CRC8_ELEM_*; a rule's elements are the target's
 #include "add_channel_dialog.h"
 #include "channel_field.h"
@@ -46,6 +48,14 @@ static QString udsHexText(const QByteArray &bytes);
 static QByteArray udsParseHex(QString text, bool *ok);
 
 namespace {
+
+// A padding byte as its combo shows it: "0x" and two uppercase digits, as
+// every hex label here is (the whole string uppercased read "0X55").
+QString padByteText(int byte)
+{
+    return QStringLiteral("0x%1").arg(
+        QString::number(byte & 0xFF, 16).toUpper().rightJustified(2, QLatin1Char('0')));
+}
 
 // The frame map draws channel names in its cell tooltips and its caption, but it
 // is handed rows — which carry a name and nothing else — and has no route to the
@@ -110,6 +120,115 @@ void reformatHexByteEdit(QLineEdit *edit, int fallback)
     const QSignalBlocker blocker(edit);
     edit->setText(QStringLiteral("0x")
                   + QStringLiteral("%1").arg(value, 2, 16, QLatin1Char('0')).toUpper());
+}
+
+// Up to 16 bits of hex, for a checksum rule's polynomial, seed and final XOR
+// (2.1.0: a CRC-16's), with parseHexByte's tolerance; and its 0xNN or 0xNNNN
+// spelling, four digits where the value needs them or the rule is 16 bits wide.
+int parseHexWord(const QString &text, bool *ok)
+{
+    QString t = text;
+    if (t.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+        t = t.mid(2);
+    bool parsed = false;
+    const uint value = t.toUInt(&parsed, 16);
+    parsed = parsed && value <= 0xFFFFu;
+    if (ok)
+        *ok = parsed;
+    return parsed ? int(value) : 0;
+}
+
+void reformatHexWordEdit(QLineEdit *edit, int fallback, bool wide)
+{
+    bool ok = false;
+    int value = parseHexWord(edit->text(), &ok);
+    if (!ok)
+        value = fallback & 0xFFFF;
+    const QSignalBlocker blocker(edit);
+    edit->setText(QStringLiteral("0x")
+                  + QStringLiteral("%1")
+                        .arg(value, (wide || value > 0xFF) ? 4 : 2, 16, QLatin1Char('0'))
+                        .toUpper());
+}
+
+// A transmit rate as typed (any transmit period, Manager 1.3.0): "50 Hz",
+// "12.5 Hz", "40 ms" or a bare number of hertz. A whole number of hertz is a
+// rate, its period derived from it as every rate's is; anything else is a
+// period, kept exactly (CommsSection::transmitPeriodMs). The device's floor is
+// 5 ms, its ceiling 65,535.
+bool parseRateText(const QString &text, int *rateHz, int *periodMs)
+{
+    QString t = text.trimmed().toLower();
+    bool ms = false;
+    if (t.endsWith(QLatin1String("ms"))) {
+        ms = true;
+        t.chop(2);
+    } else if (t.endsWith(QLatin1String("hz"))) {
+        t.chop(2);
+    }
+    bool ok = false;
+    const double v = QLocale::c().toDouble(t.trimmed(), &ok);
+    if (!ok || !(v > 0.0))
+        return false;
+    if (ms) {
+        const int p = qRound(v);
+        if (p < 5 || p > 65535)
+            return false;
+        *periodMs = p;
+        *rateHz = qBound(1, qRound(1000.0 / p), 200);
+        return true;
+    }
+    const int whole = qRound(v);
+    if (whole >= 1 && whole <= 200 && qAbs(v - whole) < 1e-9) {
+        *rateHz = whole;
+        *periodMs = 0;
+        return true;
+    }
+    const int p = qRound(1000.0 / v);
+    if (p < 5 || p > 65535)
+        return false;
+    *periodMs = p;
+    *rateHz = qBound(1, qRound(v), 200);
+    return true;
+}
+
+// The combo's text for a section's rate: its rate, or the exact period a Get
+// or a typed one left when no whole rate says it.
+QString rateText(int rateHz, int periodMs)
+{
+    if (periodMs > 0 && !(1000 % periodMs == 0 && 1000 / periodMs >= 1 && 1000 / periodMs <= 200
+                          && 1000 / periodMs == rateHz))
+        return QObject::tr("%1 ms").arg(periodMs);
+    return QObject::tr("%1 Hz").arg(rateHz);
+}
+
+// The sixteen Data IDs as the field shows them, "00 11 22 ...", and back: up to
+// sixteen bytes of hex, spaces optional. False for anything else.
+QString dataIdsText(const QList<int> &ids)
+{
+    QStringList parts;
+    for (const int id : ids)
+        parts << QStringLiteral("%1").arg(id & 0xFF, 2, 16, QLatin1Char('0')).toUpper();
+    return parts.join(QLatin1Char(' '));
+}
+
+bool parseDataIds(const QString &text, QList<int> *ids)
+{
+    QString t = text;
+    t.remove(QLatin1Char(' '));
+    if (t.size() % 2 != 0 || t.size() > 2 * CRC8_DATAID_COUNT)
+        return false;
+    QList<int> out;
+    for (int i = 0; i < t.size(); i += 2) {
+        bool ok = false;
+        const int v = t.mid(i, 2).toInt(&ok, 16);
+        if (!ok)
+            return false;
+        out << v;
+    }
+    if (ids)
+        *ids = out;
+    return true;
 }
 
 // Small editor for one compound identifier (Offset / Identifier / Identifier Mask).
@@ -263,6 +382,11 @@ SectionEditorDialog::SectionEditorDialog(Configuration *config, const CommsSecti
     auto *crcPage = new QWidget;
     buildCrcTab(crcPage);
     m_tabs->addTab(crcPage, tr("CRC8"));
+    // A transmit message's alive counter (2.1.0), the fourth tab: added always
+    // and shown for a transmit message alone, as the CRC8 tab is for its type.
+    auto *counterPage = new QWidget;
+    buildCounterTab(counterPage);
+    m_tabs->addTab(counterPage, tr("Alive Counter"));
     layout->addWidget(m_tabs);
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
@@ -325,6 +449,20 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
     m_deviceCombo->addItem(tr("Transmit CRC8"), int(SectionDevice::TransmitCrc8));
     m_deviceCombo->addItem(tr("UDS Request"), int(SectionDevice::UdsRequest));
     m_deviceCombo->addItem(tr("Message Relay"), int(SectionDevice::MessageRelay));
+    // A UDS request is a CAN Triple 2.0's (target_features.h): greyed on any
+    // other target, saying why, rather than built and refused at the Send. Not
+    // for a message that already is one, which a change of target leaves in
+    // place for Check Channels to name.
+    if (!targetHas(m_config->capacity(), TargetFeature::UdsRequests)
+        && m_section.device != SectionDevice::UdsRequest) {
+        const int uds = m_deviceCombo->findData(int(SectionDevice::UdsRequest));
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_deviceCombo->model());
+            model && uds >= 0) {
+            model->item(uds)->setEnabled(false);
+            model->item(uds)->setToolTip(
+                targetLacksText(m_config->capacity(), TargetFeature::UdsRequests));
+        }
+    }
     m_deviceCombo->setCurrentIndex(m_deviceCombo->findData(int(m_section.device)));
     connect(m_deviceCombo, &QComboBox::currentIndexChanged, this,
             &SectionEditorDialog::onDeviceChanged);
@@ -496,7 +634,8 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
             ? tr("Bit Rate Switch: the frame's data goes at the bus's FD data rate. Untick to "
                  "send the whole frame at the base rate.")
             : tr("Bit Rate Switch. This target firmware switches the bit rate on every CAN FD "
-                 "frame; a CAN Triple 2.0 with firmware 2.0.3 or later can send one without it."));
+                 "frame. ")
+                  + targetLacksText(m_config->capacity(), TargetFeature::BrsPerMessage));
     // The user's choice only: updateBrsCheck sets the box with its signals blocked.
     connect(m_brsCheck, &QCheckBox::toggled, this, [this](bool on) { m_brsChoice = on; });
     connect(m_fdCheck, &QCheckBox::toggled, this,
@@ -542,37 +681,101 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
     canGrid->addWidget(new QLabel(tr("Transmission :")), r, 0);
     m_cyclicRadio = new QRadioButton(tr("Cyclic"));
     m_triggeredRadio = new QRadioButton(tr("Triggered"));
+    // Sent only when the device script calls send() on it (Calculations >
+    // Device Script): never on a period or a condition of its own.
+    m_scriptRadio = new QRadioButton(tr("Device Script"));
+    m_scriptRadio->setToolTip(
+        targetHas(m_config->capacity(), TargetFeature::ScriptFrames)
+            ? tr("Sent only when the device script sends it - send() in Lua - and never on a "
+                 "period or a condition of its own.")
+            : targetLacksText(m_config->capacity(), TargetFeature::ScriptFrames));
+    // The gateway's transmission modes (a CAN Triple 2.0 from 2.1.0): greyed on
+    // any other target with the reason as their tooltip, unless the message
+    // already uses one, which a change of target leaves for Check Channels.
+    const bool txModes = targetHas(m_config->capacity(), TargetFeature::TxModes);
+    const QString lacksModes = targetLacksText(m_config->capacity(), TargetFeature::TxModes);
+    using Mode = CommsSection::TxMode;
+    m_onChangeRadio = new QRadioButton(tr("On Change"));
+    m_onChangeRadio->setToolTip(
+        txModes ? tr("Sent when what its frames carry changes — no sooner than its Gap after "
+                     "the last — and, with Heartbeat ticked, every period whatever they carry. "
+                     "The first frame goes at once.")
+                : lacksModes);
+    m_onEventRadio = new QRadioButton(tr("On Event"));
+    m_onEventRadio->setToolTip(
+        txModes ? tr("Sent when a User Condition becomes true: its Frames, its Gap apart. A "
+                     "condition that stays true sends no more until it has been false again.")
+                : lacksModes);
+    m_onReceiptRadio = new QRadioButton(tr("On Receipt"));
+    m_onReceiptRadio->setToolTip(
+        txModes ? tr("Sent each time a received message's frame arrives, at once: the bytes "
+                     "as received, with this message's channels packed over them, on this "
+                     "bus and identifier. Forward and modify.")
+                : lacksModes);
+    // A diagnostic answer (2.1.0): sent when a scan tool or a tester asks.
+    m_onRequestRadio = new QRadioButton(tr("On Request"));
+    m_onRequestRadio->setToolTip(
+        targetHas(m_config->capacity(), TargetFeature::DiagResponder)
+            ? tr("Sent as an ECU's answer to a diagnostic request - an OBD-II PID, a UDS "
+                 "identifier - when it arrives, and never otherwise. The request and the "
+                 "answer's first bytes are set below; the message's channels follow them.")
+            : targetLacksText(m_config->capacity(), TargetFeature::DiagResponder));
     auto *transmissionGroup = new QButtonGroup(this);
     transmissionGroup->addButton(m_cyclicRadio);
     transmissionGroup->addButton(m_triggeredRadio);
-    m_cyclicRadio->setChecked(m_section.cyclic);
-    m_triggeredRadio->setChecked(!m_section.cyclic);
+    transmissionGroup->addButton(m_onChangeRadio);
+    transmissionGroup->addButton(m_onEventRadio);
+    transmissionGroup->addButton(m_onReceiptRadio);
+    transmissionGroup->addButton(m_onRequestRadio);
+    transmissionGroup->addButton(m_scriptRadio);
+    const bool standard = m_section.txMode == Mode::Standard;
+    m_cyclicRadio->setChecked(standard && m_section.cyclic && !m_section.scriptSent);
+    m_triggeredRadio->setChecked(standard && !m_section.cyclic && !m_section.scriptSent);
+    m_onChangeRadio->setChecked(m_section.txMode == Mode::OnChange);
+    m_onEventRadio->setChecked(m_section.txMode == Mode::OnEvent);
+    m_onReceiptRadio->setChecked(m_section.txMode == Mode::OnReceipt);
+    m_onRequestRadio->setChecked(m_section.txMode == Mode::OnRequest);
+    m_scriptRadio->setChecked(standard && m_section.scriptSent);
     auto *txRow = new QHBoxLayout;
-    txRow->addWidget(m_cyclicRadio);
-    txRow->addWidget(m_triggeredRadio);
+    for (QRadioButton *radio : {m_cyclicRadio, m_triggeredRadio, m_onChangeRadio, m_onEventRadio,
+                                m_onReceiptRadio, m_onRequestRadio, m_scriptRadio})
+        txRow->addWidget(radio);
     txRow->addStretch();
     canGrid->addLayout(txRow, r, 1, 1, 3);
     ++r;
 
-    canGrid->addWidget(new QLabel(tr("Transmit Rate :")), r, 0);
+    m_rateLabel = new QLabel(tr("Transmit Rate :"));
+    canGrid->addWidget(m_rateLabel, r, 0);
     m_rateCombo = new QComboBox;
-    // 200 Hz is the ceiling: the device's transmit scheduler runs 5 ms slots
-    // (engine_core.c ENGINE_TX_SERVICE_MS), so that is the fastest period it
-    // can honour rather than merely accept.
+    // ANY RATE OR PERIOD (Manager 1.3.0): the presets, or one typed — "12.5 Hz",
+    // "40 ms". The unit keeps a period that is not a whole number of its 5 ms
+    // slots on average. 200 Hz is the ceiling: the device's transmit scheduler
+    // runs 5 ms slots (engine_core.c ENGINE_TX_SERVICE_MS), so that is the
+    // fastest period it can honour rather than merely accept.
+    m_rateCombo->setEditable(true);
+    m_rateCombo->setInsertPolicy(QComboBox::NoInsert);
     for (int hz : {1, 2, 5, 10, 20, 50, 100, 200})
         m_rateCombo->addItem(tr("%1 Hz").arg(hz), hz);
-    // A device Get can carry a rate outside the presets (odd period_ms);
-    // insert it rather than silently snapping to 1 Hz.
-    if (m_section.transmitRateHz > 0 && m_rateCombo->findData(m_section.transmitRateHz) < 0) {
-        int pos = 0;
-        while (pos < m_rateCombo->count()
-               && m_rateCombo->itemData(pos).toInt() < m_section.transmitRateHz)
-            ++pos;
-        m_rateCombo->insertItem(pos, tr("%1 Hz").arg(m_section.transmitRateHz),
-                                m_section.transmitRateHz);
-    }
-    m_rateCombo->setCurrentIndex(qMax(0, m_rateCombo->findData(m_section.transmitRateHz)));
+    m_rateCombo->lineEdit()->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9]{1,5}(\\.[0-9]{1,3})?\\s*([Hh][Zz]?|[Mm][Ss]?)?")),
+        this));
+    // A Get's exact period, or a rate outside the presets, shown as it is rather
+    // than snapped to the nearest preset.
+    m_rateCombo->setCurrentText(rateText(m_section.transmitRateHz, m_section.transmitPeriodMs));
+    m_rateCombo->setToolTip(
+        tr("How often the message is sent: a rate (\"50 Hz\", \"12.5 Hz\") or a period "
+           "(\"40 ms\"), 5 ms to 65,535 ms. The unit runs its transmit slots every 5 ms and "
+           "keeps any other period on average."));
     canGrid->addWidget(m_rateCombo, r, 1);
+    // On Change: a frame every period whatever it carries (its heartbeat).
+    m_heartbeatCheck = new QCheckBox(tr("Heartbeat"));
+    m_heartbeatCheck->setChecked(m_section.txHeartbeat);
+    m_heartbeatCheck->setToolTip(
+        tr("Also send it every period whatever it carries, so a receiver that times out "
+           "messages hears it while nothing changes. Unticked: only on a change."));
+    connect(m_heartbeatCheck, &QCheckBox::toggled, this,
+            [this]() { updateTriggerControls(); });
+    canGrid->addWidget(m_heartbeatCheck, r, 2);
     ++r;
 
     // Triggered transmit. A combo listing the document's User Conditions rather
@@ -610,9 +813,101 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
     canGrid->addWidget(m_txConditionCombo, r, 1, 1, 3);
     ++r;
 
+    // On Receipt: the received message it forwards — every receive message of
+    // the document, any bus — by bus and name, as a condition's message terms
+    // name one. userData "bus|name".
+    m_txSourceLabel = new QLabel(tr("Received Message :"));
+    canGrid->addWidget(m_txSourceLabel, r, 0);
+    m_txSourceCombo = new QComboBox;
+    {
+        // The buses as the Communications dialog has them now, this section
+        // included (liveView), not as last committed.
+        Configuration live;
+        m_config->buildLiveView(live, liveView());
+        for (int b = 0; b < 3; ++b)
+            for (const CommsSection &c : live.bus[b].sections)
+                if (c.isReceive() && !c.name.trimmed().isEmpty())
+                    m_txSourceCombo->addItem(tr("CAN %1 · %2").arg(b + 1).arg(c.name),
+                                             QStringLiteral("%1|%2").arg(b + 1).arg(c.name));
+    }
+    {
+        const QString key =
+            QStringLiteral("%1|%2").arg(m_section.txSourceBus).arg(m_section.txSourceMessage);
+        if (!m_section.txSourceMessage.isEmpty() && m_txSourceCombo->findData(key) < 0)
+            m_txSourceCombo->addItem(tr("CAN %1 · %2 (missing)")
+                                         .arg(m_section.txSourceBus)
+                                         .arg(m_section.txSourceMessage),
+                                     key);
+        if (m_txSourceCombo->count() == 0)
+            m_txSourceCombo->addItem(tr("(no receive messages defined)"), QString());
+        m_txSourceCombo->setCurrentIndex(qMax(0, m_txSourceCombo->findData(key)));
+    }
+    canGrid->addWidget(m_txSourceCombo, r, 1, 1, 2);
+    m_txKeepLengthCheck = new QCheckBox(tr("Keep its length"));
+    m_txKeepLengthCheck->setChecked(m_section.txKeepLength);
+    m_txKeepLengthCheck->setToolTip(
+        tr("Send each frame as long as the one received, rather than this message's Message "
+           "Length. A frame of more than 8 bytes goes as CAN FD."));
+    canGrid->addWidget(m_txKeepLengthCheck, r, 3);
+    ++r;
 
-    connect(m_triggeredRadio, &QRadioButton::toggled, this,
-            &SectionEditorDialog::updateTriggerControls);
+    // The gap: On Change's and On Receipt's least time between frames, On
+    // Event's time between an event's frames.
+    m_txGapLabel = new QLabel(tr("Gap :"));
+    canGrid->addWidget(m_txGapLabel, r, 0);
+    m_txGapSpin = new QSpinBox;
+    m_txGapSpin->setRange(0, 65535);
+    m_txGapSpin->setSuffix(tr(" ms"));
+    m_txGapSpin->setValue(m_section.txGapMs);
+    canGrid->addWidget(m_txGapSpin, r, 1);
+    m_txRepeatsLabel = new QLabel(tr("Frames :"));
+    canGrid->addWidget(m_txRepeatsLabel, r, 2);
+    m_txRepeatsSpin = new QSpinBox;
+    m_txRepeatsSpin->setRange(1, 255);
+    m_txRepeatsSpin->setValue(m_section.txRepeats);
+    m_txRepeatsSpin->setToolTip(tr("How many frames each event sends, a Gap apart."));
+    canGrid->addWidget(m_txRepeatsSpin, r, 3);
+    ++r;
+
+    // A RECEIVED IDENTIFIER'S MASK (2.1.0): a receive message's. Every frame
+    // whose identifier matches the Base Address where the mask has a 1, where
+    // no receive message has it exactly.
+    m_rxMaskCheck = new QCheckBox(tr("Identifier Mask :"));
+    m_rxMaskCheck->setChecked(m_section.rxMasked);
+    const bool rxMask = targetHas(m_config->capacity(), TargetFeature::RxIdMask);
+    m_rxMaskCheck->setToolTip(
+        rxMask ? tr("Receive every identifier that matches the Base Address where the mask has "
+                    "a 1 — a J1939 parameter group from any source is 0x03FFFF00 — wherever no "
+                    "receive message has the identifier exactly.")
+               : targetLacksText(m_config->capacity(), TargetFeature::RxIdMask));
+    canGrid->addWidget(m_rxMaskCheck, r, 0);
+    m_rxMaskEdit = new QLineEdit(
+        QStringLiteral("0x%1").arg(QString::number(m_section.rxIdMask, 16).toUpper()));
+    m_rxMaskEdit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("(0[xX])?[0-9A-Fa-f]{1,8}")), this));
+    canGrid->addWidget(m_rxMaskEdit, r, 1);
+    connect(m_rxMaskCheck, &QCheckBox::toggled, this,
+            [this]() { updateRxMaskControls(protocolFieldsEnabled()); });
+    ++r;
+    m_rxIdChannelLabel = new QLabel(tr("Identifier Channel :"));
+    canGrid->addWidget(m_rxIdChannelLabel, r, 0);
+    m_rxIdChannelEdit = new QLineEdit;
+    m_rxIdChannelEdit->setReadOnly(true);
+    ct::setChannelField(m_rxIdChannelEdit, m_section.rxIdChannel, m_config->catalog());
+    m_rxIdChannelEdit->setToolTip(
+        tr("Optional: told the identifier each frame came with — the bits the mask leaves "
+           "free, gathered low to high (a J1939 frame's source address in the low 8 bits) — "
+           "before the frame's channels are worked out."));
+    canGrid->addWidget(m_rxIdChannelEdit, r, 1, 1, 2);
+    m_rxIdChannelButton = new QPushButton(tr("Select…"));
+    connect(m_rxIdChannelButton, &QPushButton::clicked, this,
+            &SectionEditorDialog::onSelectRxIdChannel);
+    canGrid->addWidget(m_rxIdChannelButton, r, 3);
+    ++r;
+
+    for (QRadioButton *radio : {m_triggeredRadio, m_onChangeRadio, m_onEventRadio,
+                                m_onReceiptRadio, m_onRequestRadio, m_scriptRadio})
+        connect(radio, &QRadioButton::toggled, this, &SectionEditorDialog::updateTriggerControls);
 
     // Compound transmit cadence: Batch (all variants each period) vs Sequential
     // (one variant per period, round-robin). Shown only for compound transmit.
@@ -681,13 +976,10 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
     udsGrid->addWidget(new QLabel(tr("Padding :")), ur, 0);
     m_udsPadCombo = new QComboBox;
     for (int pad : {0x00, 0x55, 0xAA, 0xFF})
-        m_udsPadCombo->addItem(QStringLiteral("0x%1").arg(pad, 2, 16, QLatin1Char('0')).toUpper(),
-                               pad);
+        m_udsPadCombo->addItem(padByteText(pad), pad);
     m_udsPadCombo->addItem(tr("None"), -1);
     if (m_udsPadCombo->findData(m_section.udsPadByte) < 0)
-        m_udsPadCombo->addItem(
-            QStringLiteral("0x%1").arg(m_section.udsPadByte, 2, 16, QLatin1Char('0')).toUpper(),
-            m_section.udsPadByte);
+        m_udsPadCombo->addItem(padByteText(m_section.udsPadByte), m_section.udsPadByte);
     m_udsPadCombo->setCurrentIndex(m_udsPadCombo->findData(m_section.udsPadByte));
     m_udsPadCombo->setToolTip(tr("Every frame of the request and the unit's flow control is "
                                  "padded to 8 bytes with this byte, as most ECUs expect."));
@@ -724,7 +1016,132 @@ void SectionEditorDialog::buildParametersTab(QWidget *page)
     connect(m_udsResultButton, &QPushButton::clicked, this,
             &SectionEditorDialog::onSelectUdsResultChannel);
     udsGrid->addWidget(m_udsResultButton, ur, 3);
+    ++ur;
+    // Channels over the request's bytes (2.1.0): live data in the request.
+    udsGrid->addWidget(new QLabel(tr("Request Channels :")), ur, 0, Qt::AlignTop);
+    m_udsRequestRowsList = new QListWidget;
+    m_udsRequestRowsList->setObjectName(QStringLiteral("udsRequestRows"));
+    m_udsRequestRowsList->setMaximumHeight(72);
+    m_udsRequestRowsList->setToolTip(
+        targetHas(m_config->capacity(), TargetFeature::UdsRequestChannels)
+            ? tr("Channels packed over the request's bytes each time it goes, laid out as a "
+                 "transmit message's: the value a 2E F1 90 writes, the key a 27 02 sends. The "
+                 "request's own bytes stay wherever no channel falls.")
+            : targetLacksText(m_config->capacity(), TargetFeature::UdsRequestChannels));
+    udsGrid->addWidget(m_udsRequestRowsList, ur, 1, 1, 2);
+    auto *requestRowButtons = new QVBoxLayout;
+    m_udsRequestAdd = new QPushButton(tr("Add…"));
+    m_udsRequestAdd->setObjectName(QStringLiteral("udsRequestAdd"));
+    m_udsRequestChange = new QPushButton(tr("Change…"));
+    m_udsRequestChange->setObjectName(QStringLiteral("udsRequestChange"));
+    m_udsRequestRemove = new QPushButton(tr("Remove"));
+    m_udsRequestRemove->setObjectName(QStringLiteral("udsRequestRemove"));
+    for (QPushButton *b : {m_udsRequestAdd, m_udsRequestChange, m_udsRequestRemove})
+        requestRowButtons->addWidget(b);
+    connect(m_udsRequestAdd, &QPushButton::clicked, this, &SectionEditorDialog::onAddUdsRequestRow);
+    connect(m_udsRequestChange, &QPushButton::clicked, this,
+            &SectionEditorDialog::onChangeUdsRequestRow);
+    connect(m_udsRequestRemove, &QPushButton::clicked, this,
+            &SectionEditorDialog::onRemoveUdsRequestRow);
+    connect(m_udsRequestRowsList, &QListWidget::itemDoubleClicked, this,
+            &SectionEditorDialog::onChangeUdsRequestRow);
+    udsGrid->addLayout(requestRowButtons, ur, 3);
+    rebuildUdsRequestRows();
     layout->addWidget(m_udsGroup);
+
+    // ---- Diagnostic Answer (TxMode::OnRequest; a CAN Triple 2.0 from firmware
+    // 2.1.0). The answer's identifier is the Base Address above, relabelled
+    // Answer ID, and Message Length, relabelled Channel Bytes, the bytes of
+    // channels after the fixed ones. Built for every section and shown for an
+    // On Request one (updateDiagControls), as the UDS group is.
+    m_diagGroup = new QGroupBox(tr("Diagnostic Answer"));
+    auto *diagGrid = new QGridLayout(m_diagGroup);
+    int dr = 0;
+    const auto idText = [](quint32 id) {
+        return QStringLiteral("0x%1").arg(QString::number(id, 16).toUpper());
+    };
+    diagGrid->addWidget(new QLabel(tr("Request ID :")), dr, 0);
+    m_diagAddressEdit = new QLineEdit(idText(m_section.diagRequestAddress));
+    m_diagAddressEdit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("(0[xX])?[0-9A-Fa-f]{1,8}")), this));
+    m_diagAddressEdit->setToolTip(
+        tr("The ECU's own (physical) request address: 0x7E0 for the engine, 0x18DA10F1 in 29 "
+           "bits. A tester's flow control for a long answer arrives on it too."));
+    diagGrid->addWidget(m_diagAddressEdit, dr, 1);
+    m_diagFunctionalCheck = new QCheckBox(tr("Functional ID :"));
+    m_diagFunctionalCheck->setChecked(m_section.diagFunctional);
+    m_diagFunctionalCheck->setToolTip(
+        tr("Also answer on the address every ECU listens on: 0x7DF, or 0x18DB33F1 in 29 bits. "
+           "Most OBD-II scan tools ask there first."));
+    diagGrid->addWidget(m_diagFunctionalCheck, dr, 2);
+    m_diagFunctionalEdit = new QLineEdit(idText(m_section.diagFunctionalAddress));
+    m_diagFunctionalEdit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("(0[xX])?[0-9A-Fa-f]{1,8}")), this));
+    diagGrid->addWidget(m_diagFunctionalEdit, dr, 3);
+    connect(m_diagFunctionalCheck, &QCheckBox::toggled, this,
+            [this]() { updateDiagControls(protocolFieldsEnabled()); });
+    ++dr;
+    diagGrid->addWidget(new QLabel(tr("Request :")), dr, 0);
+    m_diagRequestEdit = new QLineEdit(udsHexText(m_section.diagRequest));
+    m_diagRequestEdit->setPlaceholderText(QStringLiteral("01 0C"));
+    m_diagRequestEdit->setToolTip(
+        tr("What a request must be, exactly, in hex, the service first: 01 0C asks for the "
+           "engine speed (OBD-II mode 01, PID 0C), 09 02 for the VIN, 22 F1 90 reads "
+           "identifier F190. 1 to 7 bytes."));
+    diagGrid->addWidget(m_diagRequestEdit, dr, 1, 1, 3);
+    ++dr;
+    diagGrid->addWidget(new QLabel(tr("Answer Begins :")), dr, 0);
+    m_diagFixedEdit = new QLineEdit(udsHexText(m_section.diagFixed));
+    m_diagFixedEdit->setPlaceholderText(QStringLiteral("41 0C"));
+    m_diagFixedEdit->setToolTip(
+        tr("The answer's fixed bytes, before its channels: 41 0C for 01 0C (the service plus "
+           "0x40, then the PID), 49 02 01 and the VIN's 17 characters for 09 02, 62 F1 90 for "
+           "22 F1 90."));
+    diagGrid->addWidget(m_diagFixedEdit, dr, 1, 1, 2);
+    m_diagUsualButton = new QPushButton(tr("Usual"));
+    m_diagUsualButton->setToolTip(
+        tr("The usual positive answer's beginning: the request's service plus 0x40, then the "
+           "rest of the request (41 0C for 01 0C)."));
+    connect(m_diagUsualButton, &QPushButton::clicked, this, [this]() {
+        bool ok = false;
+        QByteArray bytes = udsParseHex(m_diagRequestEdit->text(), &ok);
+        if (!ok || bytes.isEmpty())
+            return;
+        bytes[0] = char(quint8(quint8(bytes[0]) + 0x40u));
+        m_diagFixedEdit->setText(udsHexText(bytes));
+    });
+    diagGrid->addWidget(m_diagUsualButton, dr, 3);
+    ++dr;
+    diagGrid->addWidget(new QLabel(tr("Padding :")), dr, 0);
+    m_diagPadCombo = new QComboBox;
+    for (int pad : {0x00, 0x55, 0xAA, 0xCC, 0xFF})
+        m_diagPadCombo->addItem(padByteText(pad), pad);
+    m_diagPadCombo->addItem(tr("None"), -1);
+    if (m_diagPadCombo->findData(m_section.diagPadByte) < 0)
+        m_diagPadCombo->addItem(padByteText(m_section.diagPadByte), m_section.diagPadByte);
+    m_diagPadCombo->setCurrentIndex(m_diagPadCombo->findData(m_section.diagPadByte));
+    m_diagPadCombo->setToolTip(tr("Every frame of the answer is padded to 8 bytes with this "
+                                  "byte, as most testers expect."));
+    diagGrid->addWidget(m_diagPadCombo, dr, 1);
+    ++dr;
+    diagGrid->addWidget(new QLabel(tr("Answers Channel :")), dr, 0);
+    m_diagCountEdit = new QLineEdit;
+    m_diagCountEdit->setReadOnly(true);
+    ct::setChannelField(m_diagCountEdit, m_section.diagCountChannel, m_config->catalog());
+    m_diagCountEdit->setToolTip(tr("Optional: counted up by one each time the unit answers."));
+    diagGrid->addWidget(m_diagCountEdit, dr, 1, 1, 2);
+    m_diagCountButton = new QPushButton(tr("Select…"));
+    connect(m_diagCountButton, &QPushButton::clicked, this,
+            &SectionEditorDialog::onSelectDiagCountChannel);
+    diagGrid->addWidget(m_diagCountButton, dr, 3);
+    ++dr;
+    m_diagNote = new QLabel(
+        tr("The answer is the bytes above, then this message's Channel Bytes, its channels "
+           "laid out from bit 0 as in any message. Up to 7 bytes go in one frame; a longer "
+           "answer goes as the tester asks for the rest."));
+    m_diagNote->setWordWrap(true);
+    diagGrid->addWidget(m_diagNote, dr, 0, 1, 4);
+    layout->addWidget(m_diagGroup);
 
     // CAN Triple-specific: gateway routing of this message.
     m_routeGroup = new QGroupBox(tr("Gateway Routing (CAN Triple)"));
@@ -840,6 +1257,14 @@ void SectionEditorDialog::updateUdsControls(bool editable)
                                      m_udsResultButton};
     for (QWidget *w : fields)
         w->setEnabled(editable);
+    // The request's channels: on a target that packs them, or where some are
+    // already (a change of target leaves them for Check Channels).
+    const bool requestRows = targetHas(m_config->capacity(), TargetFeature::UdsRequestChannels)
+                             || !m_section.udsRequestRows.isEmpty();
+    for (QWidget *w : std::initializer_list<QWidget *>{m_udsRequestRowsList, m_udsRequestAdd,
+                                                       m_udsRequestChange, m_udsRequestRemove})
+        if (w)
+            w->setEnabled(editable && requestRows);
     if (m_addressLabel)
         m_addressLabel->setText(uds ? tr("Request ID :") : tr("Base Address :"));
     m_lengthLabel->setText(uds ? tr("Response Length :") : tr("Message Length :"));
@@ -847,6 +1272,101 @@ void SectionEditorDialog::updateUdsControls(bool editable)
         uds ? tr("The bytes of the response kept for the channels, 1 to 4,095. Byte 0 is the "
                  "response's service byte, so a Read Data By Identifier's data begins at byte 3.")
             : QString());
+}
+
+int SectionEditorDialog::udsRequestLength() const
+{
+    bool ok = false;
+    const QByteArray typed = udsParseHex(m_udsRequestEdit->text(), &ok);
+    return ok ? int(typed.size()) : int(m_section.udsRequest.size());
+}
+
+void SectionEditorDialog::rebuildUdsRequestRows()
+{
+    if (!m_udsRequestRowsList)
+        return;
+    const int keep = m_udsRequestRowsList->currentRow();
+    m_udsRequestRowsList->clear();
+    for (const CommsChannelRow &row : m_section.udsRequestRows)
+        m_udsRequestRowsList->addItem(
+            tr("%1 — bit %2, %3 bits").arg(m_config->catalog().labelFor(row.channelName))
+                .arg(row.startBit)
+                .arg(row.bitLength));
+    m_udsRequestRowsList->setCurrentRow(qMin(keep, m_udsRequestRowsList->count() - 1));
+}
+
+void SectionEditorDialog::onAddUdsRequestRow()
+{
+    syncParametersFromUi();
+    // Laid out over the request's bytes, as typed: a transmit row's pick.
+    AddChannelDialog dialog(m_config, CommsChannelRow{}, m_section.alignment,
+                            qMax(1, udsRequestLength()), true, liveView(), this,
+                            m_section.protection);
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    m_section.udsRequestRows.append(dialog.row());
+    rebuildUdsRequestRows();
+    m_udsRequestRowsList->setCurrentRow(m_udsRequestRowsList->count() - 1);
+}
+
+void SectionEditorDialog::onChangeUdsRequestRow()
+{
+    const int row = m_udsRequestRowsList ? m_udsRequestRowsList->currentRow() : -1;
+    if (row < 0 || row >= m_section.udsRequestRows.size())
+        return;
+    syncParametersFromUi();
+    AddChannelDialog dialog(m_config, m_section.udsRequestRows.at(row), m_section.alignment,
+                            qMax(1, udsRequestLength()), true, liveView(), this,
+                            m_section.protection);
+    if (dialog.exec() != QDialog::Accepted || row >= m_section.udsRequestRows.size())
+        return;
+    m_section.udsRequestRows[row] = dialog.row();
+    rebuildUdsRequestRows();
+}
+
+void SectionEditorDialog::onRemoveUdsRequestRow()
+{
+    const int row = m_udsRequestRowsList ? m_udsRequestRowsList->currentRow() : -1;
+    if (row < 0 || row >= m_section.udsRequestRows.size())
+        return;
+    m_section.udsRequestRows.removeAt(row);
+    rebuildUdsRequestRows();
+}
+
+void SectionEditorDialog::updateDiagControls(bool editable)
+{
+    if (!m_diagGroup)
+        return;
+    const auto device = SectionDevice(m_deviceCombo->currentData().toInt());
+    const bool answer = (device == SectionDevice::TransmitMessage
+                         || device == SectionDevice::TransmitCrc8)
+                        && chosenTxMode() == CommsSection::TxMode::OnRequest;
+    m_diagGroup->setVisible(answer);
+    for (QWidget *w : std::initializer_list<QWidget *>{
+             m_diagAddressEdit, m_diagFunctionalCheck, m_diagRequestEdit, m_diagFixedEdit,
+             m_diagUsualButton, m_diagPadCombo, m_diagCountEdit, m_diagCountButton})
+        w->setEnabled(editable);
+    m_diagFunctionalEdit->setEnabled(editable && m_diagFunctionalCheck->isChecked());
+    // A UDS request has its own words for these (updateUdsControls).
+    if (device == SectionDevice::UdsRequest)
+        return;
+    if (m_addressLabel)
+        m_addressLabel->setText(answer ? tr("Answer ID :") : tr("Base Address :"));
+    m_lengthLabel->setText(answer ? tr("Channel Bytes :") : tr("Message Length :"));
+    m_lengthEdit->setToolTip(answer ? tr("The bytes of channels after the answer's first bytes, "
+                                         "0 to 64, laid out from bit 0 in Transmitted Channels.")
+                                    : QString());
+}
+
+void SectionEditorDialog::onSelectDiagCountChannel()
+{
+    // The unit WRITES this channel (a count of its answers): an output pick.
+    syncParametersFromUi();
+    const QString current = ct::channelField(m_diagCountEdit);
+    const QString picked = SelectChannelDialog::pickOutput(m_config, current, this, liveView());
+    if (picked.isEmpty())
+        return;
+    ct::setChannelField(m_diagCountEdit, picked, m_config->catalog());
 }
 
 void SectionEditorDialog::onSelectUdsResultChannel()
@@ -897,7 +1417,43 @@ void SectionEditorDialog::applyDeviceKindEnablement(bool editable)
     m_deviceCombo->setEnabled(editable);
     m_cyclicRadio->setEnabled(editable && transmit);
     m_triggeredRadio->setEnabled(editable && transmit);
-    m_rateCombo->setEnabled(editable && transmit);
+    // A UDS request's frames are the transport's, so no script sends one; and
+    // a target without frame buffers keeps the choice greyed with the reason
+    // (its tooltip) — though a message already set so may still be moved off it.
+    m_scriptRadio->setEnabled(
+        editable && transmit && !uds
+        && (targetHas(m_config->capacity(), TargetFeature::ScriptFrames)
+            || m_scriptRadio->isChecked()));
+    // The gateway's modes: a transmit message's (a UDS request's frames are the
+    // transport's), on a target that runs them, or one already set so.
+    const bool txModes = targetHas(m_config->capacity(), TargetFeature::TxModes);
+    for (QRadioButton *radio : {m_onChangeRadio, m_onEventRadio, m_onReceiptRadio})
+        radio->setEnabled(editable && transmit && !uds && (txModes || radio->isChecked()));
+    // On Request: a plain transmit message's (an answer carries no checksum),
+    // on a target that answers, or one already set so.
+    m_onRequestRadio->setEnabled(
+        editable && device == SectionDevice::TransmitMessage
+        && (targetHas(m_config->capacity(), TargetFeature::DiagResponder)
+            || m_onRequestRadio->isChecked()));
+    // The rate: Cyclic's and Triggered's, On Change's heartbeat's; On Event and
+    // On Receipt send on what happens, and a script-sent message on send().
+    {
+        using Mode = CommsSection::TxMode;
+        const Mode mode = chosenTxMode();
+        m_rateCombo->setEnabled(editable && transmit && !m_scriptRadio->isChecked()
+                                && mode != Mode::OnEvent && mode != Mode::OnReceipt
+                                && mode != Mode::OnRequest
+                                && (mode != Mode::OnChange || m_heartbeatCheck->isChecked()));
+    }
+    m_heartbeatCheck->setEnabled(editable && transmit);
+    if (m_txSourceLabel)
+        for (QWidget *w : std::initializer_list<QWidget *>{m_txSourceLabel, m_txSourceCombo,
+                                                           m_txKeepLengthCheck, m_txGapLabel,
+                                                           m_txGapSpin, m_txRepeatsLabel,
+                                                           m_txRepeatsSpin})
+            w->setEnabled(editable && transmit && !uds);
+    updateRxMaskControls(editable);
+    applyCounterEnablement(editable);
     // Enabled by message kind and tier here; SHOWN or hidden by
     // updateTriggerControls according to Cyclic/Triggered. Both passes have to
     // name these, or a tier dropping back to None re-enables a control the
@@ -910,6 +1466,7 @@ void SectionEditorDialog::applyDeviceKindEnablement(bool editable)
     m_fdCheck->setEnabled(editable && !relay && m_fdAllowed);
     updateBrsCheck(editable); // BRS beside it: a transmit message's alone
     updateUdsControls(editable);
+    updateDiagControls(editable); // after: it relabels the address and the length too
     // Message length is the DLC of a frame you compose; a receive message's
     // length comes from the sender, so only a transmit message sets it.
     m_lengthLabel->setEnabled(editable && transmit);
@@ -961,7 +1518,158 @@ void SectionEditorDialog::applyDeviceKindEnablement(bool editable)
     // every widget inside dead. applyCrcEnablement handles those.
     if (m_tabs && m_tabs->count() > 2)
         m_tabs->setTabVisible(2, device == SectionDevice::TransmitCrc8);
+    // The Alive Counter tab: a transmit message's, CRC8 or not (2.1.0).
+    if (m_tabs && m_tabs->count() > 3)
+        m_tabs->setTabVisible(3, device == SectionDevice::TransmitMessage
+                                     || device == SectionDevice::TransmitCrc8);
     applyCrcEnablement(editable);
+}
+
+CommsSection::TxMode SectionEditorDialog::chosenTxMode() const
+{
+    using Mode = CommsSection::TxMode;
+    if (m_onChangeRadio && m_onChangeRadio->isChecked())
+        return Mode::OnChange;
+    if (m_onEventRadio && m_onEventRadio->isChecked())
+        return Mode::OnEvent;
+    if (m_onReceiptRadio && m_onReceiptRadio->isChecked())
+        return Mode::OnReceipt;
+    if (m_onRequestRadio && m_onRequestRadio->isChecked())
+        return Mode::OnRequest;
+    return Mode::Standard;
+}
+
+void SectionEditorDialog::updateRxMaskControls(bool editable)
+{
+    if (!m_rxMaskCheck)
+        return;
+    const bool receive =
+        SectionDevice(m_deviceCombo->currentData().toInt()) == SectionDevice::ReceiveMessage;
+    const bool target = targetHas(m_config->capacity(), TargetFeature::RxIdMask);
+    for (QWidget *w : std::initializer_list<QWidget *>{m_rxMaskCheck, m_rxMaskEdit,
+                                                       m_rxIdChannelLabel, m_rxIdChannelEdit,
+                                                       m_rxIdChannelButton})
+        w->setVisible(receive && (target || m_rxMaskCheck->isChecked()));
+    m_rxMaskCheck->setEnabled(editable && receive && (target || m_rxMaskCheck->isChecked()));
+    const bool on = editable && receive && m_rxMaskCheck->isChecked();
+    m_rxMaskEdit->setEnabled(on);
+    m_rxIdChannelLabel->setEnabled(on);
+    m_rxIdChannelEdit->setEnabled(on);
+    m_rxIdChannelButton->setEnabled(on);
+}
+
+void SectionEditorDialog::onSelectRxIdChannel()
+{
+    // The unit WRITES this channel (the identifier each frame came with): an
+    // output pick, as the CRC channel's is.
+    syncParametersFromUi();
+    const QString picked = SelectChannelDialog::pickOutput(
+        m_config, ct::channelField(m_rxIdChannelEdit), this, liveView());
+    if (picked.isEmpty())
+        return;
+    ct::setChannelField(m_rxIdChannelEdit, picked, m_config->catalog());
+}
+
+void SectionEditorDialog::buildCounterTab(QWidget *page)
+{
+    auto *layout = new QVBoxLayout(page);
+    const DeviceCapacity &target = m_config->capacity();
+    m_counterCheck = new QCheckBox(tr("An alive counter in every frame"));
+    m_counterCheck->setChecked(m_section.counterEnabled);
+    m_counterCheck->setToolTip(
+        targetHas(target, TargetFeature::AliveCounters)
+            ? tr("A rolling counter the receiver checks to know each frame is new: it steps "
+                 "once in every frame sent, and round again at the end of its range.")
+            : targetLacksText(target, TargetFeature::AliveCounters));
+    connect(m_counterCheck, &QCheckBox::toggled, this, [this]() {
+        applyCounterEnablement(protocolFieldsEnabled());
+        refreshBitTable();
+    });
+    layout->addWidget(m_counterCheck);
+
+    auto *group = new QGroupBox(tr("Alive Counter"));
+    auto *grid = new QGridLayout(group);
+    grid->setColumnStretch(4, 1);
+    int r = 0;
+    const auto addSpin = [&](const QString &label, int lo, int hi, int value, int column) {
+        auto *spin = new QSpinBox;
+        spin->setRange(lo, hi);
+        spin->setValue(qBound(lo, value, hi));
+        grid->addWidget(new QLabel(label), r, column);
+        grid->addWidget(spin, r, column + 1);
+        // The frame map shades the counter's bits as they are typed.
+        connect(spin, &QSpinBox::valueChanged, this, &SectionEditorDialog::refreshBitTable);
+        return spin;
+    };
+    m_counterStartSpin = addSpin(tr("Start Bit :"), 0, 511, m_section.counterStartBit, 0);
+    m_counterStartSpin->setToolTip(
+        tr("The counter's least significant bit, numbered as a channel's start bit is, in "
+           "the message's byte order (Parameters > Alignment)."));
+    m_counterBitsSpin =
+        addSpin(tr("Length :"), 1, MSGOPT_COUNTER_BITS_MAX, m_section.counterBits, 2);
+    m_counterBitsSpin->setSuffix(tr(" bits"));
+    ++r;
+    m_counterMinSpin = addSpin(tr("Minimum :"), 0, 0xFFFF, m_section.counterMin, 0);
+    m_counterMaxSpin = addSpin(tr("Maximum :"), 0, 0xFFFF, m_section.counterMax, 2);
+    m_counterMaxSpin->setToolTip(
+        tr("The last value before it starts again at the minimum. Below the minimum: the "
+           "field's whole range, 0 to its largest value."));
+    ++r;
+    m_counterStepSpin = addSpin(tr("Step :"), 1, 255, m_section.counterStep, 0);
+    // Their widths are their largest values: no arrows (field_widths.h).
+    ++r;
+    grid->addWidget(new QLabel(tr("Channel :")), r, 0);
+    m_counterChannelEdit = new QLineEdit;
+    m_counterChannelEdit->setReadOnly(true);
+    ct::setChannelField(m_counterChannelEdit, m_section.counterChannel, m_config->catalog());
+    m_counterChannelEdit->setToolTip(
+        tr("Optional: told the value each frame was sent with, to watch or to use."));
+    grid->addWidget(m_counterChannelEdit, r, 1, 1, 3);
+    m_counterChannelButton = new QPushButton(tr("Select…"));
+    connect(m_counterChannelButton, &QPushButton::clicked, this,
+            &SectionEditorDialog::onSelectCounterChannel);
+    grid->addWidget(m_counterChannelButton, r, 4, Qt::AlignLeft);
+    ++r;
+    layout->addWidget(group);
+
+    m_counterNote = new QLabel(
+        tr("Written after the channels and before the checksum, so a Transmit CRC8's "
+           "checksum covers it. Each frame on the wire takes the next value: a compound "
+           "message's identifiers one each, and a frame the unit replaces while it still "
+           "waits for the bus keeps the value it had, so the receiver never sees one "
+           "skipped. A CAN Triple 2.0 from firmware 2.1.0."));
+    m_counterNote->setWordWrap(true);
+    m_counterNote->setStyleSheet(QStringLiteral("color: gray;"));
+    layout->addWidget(m_counterNote);
+    layout->addStretch();
+}
+
+void SectionEditorDialog::applyCounterEnablement(bool editable)
+{
+    if (!m_counterCheck)
+        return;
+    const auto device = SectionDevice(m_deviceCombo->currentData().toInt());
+    const bool transmit =
+        device == SectionDevice::TransmitMessage || device == SectionDevice::TransmitCrc8;
+    m_counterCheck->setEnabled(editable && transmit
+                               && (targetHas(m_config->capacity(), TargetFeature::AliveCounters)
+                                   || m_counterCheck->isChecked()));
+    const bool on = editable && transmit && m_counterCheck->isChecked();
+    for (QWidget *w : std::initializer_list<QWidget *>{m_counterStartSpin, m_counterBitsSpin,
+                                                       m_counterMinSpin, m_counterMaxSpin,
+                                                       m_counterStepSpin, m_counterChannelEdit,
+                                                       m_counterChannelButton})
+        w->setEnabled(on);
+}
+
+void SectionEditorDialog::onSelectCounterChannel()
+{
+    syncParametersFromUi();
+    const QString picked = SelectChannelDialog::pickOutput(
+        m_config, ct::channelField(m_counterChannelEdit), this, liveView());
+    if (picked.isEmpty())
+        return;
+    ct::setChannelField(m_counterChannelEdit, picked, m_config->catalog());
 }
 
 void SectionEditorDialog::onDeviceChanged()
@@ -999,12 +1707,50 @@ void SectionEditorDialog::updateTriggerControls()
                           || device == SectionDevice::UdsRequest;
     // Hidden rather than merely disabled on a Cyclic message: the two settings
     // have no meaning at all without a trigger, and a greyed-out control invites
-    // the reader to wonder what would happen if they could reach it.
-    const bool show = transmit && m_triggeredRadio && m_triggeredRadio->isChecked();
+    // the reader to wonder what would happen if they could reach it. On Event
+    // reads the same condition, on its rising edge.
+    using Mode = CommsSection::TxMode;
+    const Mode mode = chosenTxMode();
+    const bool show = transmit
+                      && ((m_triggeredRadio && m_triggeredRadio->isChecked()) || mode == Mode::OnEvent);
     if (m_txConditionLabel)
         m_txConditionLabel->setVisible(show);
     if (m_txConditionCombo)
         m_txConditionCombo->setVisible(show);
+    // The rows the gateway's modes read, each shown for its own.
+    const bool uds = device == SectionDevice::UdsRequest;
+    const bool receipt = transmit && !uds && mode == Mode::OnReceipt;
+    const bool gap = transmit && !uds && mode != Mode::Standard && mode != Mode::OnRequest;
+    if (m_txSourceLabel) {
+        m_txSourceLabel->setVisible(receipt);
+        m_txSourceCombo->setVisible(receipt);
+        m_txKeepLengthCheck->setVisible(receipt);
+        m_txGapLabel->setVisible(gap);
+        m_txGapSpin->setVisible(gap);
+        m_txGapLabel->setText(mode == Mode::OnEvent ? tr("Frame Gap :") : tr("Least Gap :"));
+        m_txGapSpin->setToolTip(
+            mode == Mode::OnEvent
+                ? tr("The time between an event's frames.")
+                : tr("The least time between two frames: a change or a received frame inside "
+                     "it waits (On Change) or is not forwarded (On Receipt). 0: none."));
+        m_txRepeatsLabel->setVisible(transmit && !uds && mode == Mode::OnEvent);
+        m_txRepeatsSpin->setVisible(transmit && !uds && mode == Mode::OnEvent);
+    }
+    // On Change: the rate is its heartbeat's, when it has one. On Event and On
+    // Receipt send on what happens, and read no rate.
+    const bool onChange = transmit && !uds && mode == Mode::OnChange;
+    if (m_heartbeatCheck)
+        m_heartbeatCheck->setVisible(onChange);
+    if (m_rateLabel)
+        m_rateLabel->setText(onChange ? tr("Heartbeat :") : tr("Transmit Rate :"));
+    // A message the script sends has no rate of its own: send() is its rate.
+    if (m_rateCombo && m_scriptRadio)
+        m_rateCombo->setEnabled(transmit && !m_scriptRadio->isChecked()
+                                && m_cyclicRadio->isEnabled()
+                                && mode != Mode::OnEvent && mode != Mode::OnReceipt
+                                && mode != Mode::OnRequest
+                                && (!onChange || m_heartbeatCheck->isChecked()));
+    updateDiagControls(protocolFieldsEnabled());
 }
 
 void SectionEditorDialog::updateTxModeControls()
@@ -1707,17 +2453,93 @@ void SectionEditorDialog::syncParametersFromUi()
         m_section.udsStMin = m_udsStMinSpin->value();
         m_section.udsResultChannel = ct::channelField(m_udsResultEdit);
     }
+    if (m_diagGroup) {
+        // A diagnostic answer's (2.1.0); text that does not parse (cleared
+        // mid-edit) leaves the section's as it was.
+        const auto hexId = [](QString text, quint32 *out) {
+            if (text.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+                text = text.mid(2);
+            bool ok = false;
+            const uint id = text.toUInt(&ok, 16);
+            if (ok)
+                *out = id;
+        };
+        hexId(m_diagAddressEdit->text(), &m_section.diagRequestAddress);
+        hexId(m_diagFunctionalEdit->text(), &m_section.diagFunctionalAddress);
+        m_section.diagFunctional = m_diagFunctionalCheck->isChecked();
+        bool ok = false;
+        const QByteArray request = udsParseHex(m_diagRequestEdit->text(), &ok);
+        if (ok)
+            m_section.diagRequest = request;
+        const QByteArray fixed = udsParseHex(m_diagFixedEdit->text(), &ok);
+        if (ok)
+            m_section.diagFixed = fixed;
+        else if (m_diagFixedEdit->text().trimmed().isEmpty())
+            m_section.diagFixed.clear();
+        m_section.diagPadByte = m_diagPadCombo->currentData().toInt();
+        m_section.diagCountChannel = ct::channelField(m_diagCountEdit);
+    }
     bool lengthOk = false;
     const int length = ct::parseIntText(m_lengthEdit->text(), &lengthOk);
     if (lengthOk) // keep the previous value while the field is cleared mid-edit
         m_section.messageLengthBytes = length;
-    m_section.cyclic = m_cyclicRadio->isChecked();
-    const int newRate = m_rateCombo->currentData().toInt();
-    // Changing the dropdown states new intent, so derive the period from it;
-    // an untouched rate keeps the exact device period from a Get.
-    if (newRate != m_section.transmitRateHz)
-        m_section.transmitPeriodMs = 0;
-    m_section.transmitRateHz = newRate;
+    // Cyclic unless Triggered: a message sent by the script keeps cyclic, so
+    // taking it off the script later leaves it the plain message it was. A
+    // gateway mode (2.1.0) is Cyclic beside its mode, which is what an older
+    // reading of the record would take it for.
+    m_section.txMode = chosenTxMode();
+    const bool standard = m_section.txMode == CommsSection::TxMode::Standard;
+    m_section.cyclic = !standard || !m_triggeredRadio->isChecked();
+    m_section.scriptSent = standard && m_scriptRadio->isChecked();
+    // The rate or the period as typed or picked (parseRateText): a whole rate
+    // derives its period, anything else is kept exactly. Text that does not
+    // parse (cleared mid-edit) leaves the section's as it was.
+    {
+        int rate = m_section.transmitRateHz, period = m_section.transmitPeriodMs;
+        if (parseRateText(m_rateCombo->currentText(), &rate, &period)) {
+            m_section.transmitRateHz = rate;
+            m_section.transmitPeriodMs = period;
+        }
+    }
+    m_section.txHeartbeat = m_heartbeatCheck->isChecked();
+    m_section.txGapMs = m_txGapSpin->value();
+    m_section.txRepeats = m_txRepeatsSpin->value();
+    m_section.txKeepLength = m_txKeepLengthCheck->isChecked();
+    {
+        const QString key = m_txSourceCombo->currentData().toString();
+        const int bar = int(key.indexOf(QLatin1Char('|')));
+        if (bar > 0) {
+            m_section.txSourceBus = key.left(bar).toInt();
+            m_section.txSourceMessage = key.mid(bar + 1);
+        } else if (m_section.txMode == CommsSection::TxMode::OnReceipt) {
+            m_section.txSourceBus = 0;
+            m_section.txSourceMessage.clear();
+        }
+    }
+    // The received identifier's mask (2.1.0); a mask that does not parse
+    // (cleared mid-edit) leaves the section's as it was.
+    m_section.rxMasked = m_rxMaskCheck->isChecked();
+    {
+        QString mt = m_rxMaskEdit->text();
+        if (mt.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+            mt = mt.mid(2);
+        bool ok = false;
+        const uint mask = mt.toUInt(&ok, 16);
+        if (ok)
+            m_section.rxIdMask = mask & 0x1FFFFFFFu;
+    }
+    m_section.rxIdChannel = ct::channelField(m_rxIdChannelEdit);
+    // The alive counter (2.1.0), read whatever the device: its settings kept
+    // for a section moved off Transmit and back, as the CRC recipe's are.
+    if (m_counterCheck) {
+        m_section.counterEnabled = m_counterCheck->isChecked();
+        m_section.counterStartBit = m_counterStartSpin->value();
+        m_section.counterBits = m_counterBitsSpin->value();
+        m_section.counterMin = m_counterMinSpin->value();
+        m_section.counterMax = m_counterMaxSpin->value();
+        m_section.counterStep = m_counterStepSpin->value();
+        m_section.counterChannel = ct::channelField(m_counterChannelEdit);
+    }
     // Read back whatever the combo holds, even on a Cyclic message where the row
     // is hidden. Clearing it here would throw away the user's choice the moment
     // they flipped to Cyclic and back, and mapToDevice ignores the field unless
@@ -1771,18 +2593,28 @@ void SectionEditorDialog::syncParametersFromUi()
         m_section.crcByteLocation = m_crcByteCombo->currentData().toInt();
         // Like the length above: keep the previous value while a field is
         // cleared mid-edit. accept() is where an unparsable byte is refused.
+        // Up to 16 bits each (a CRC-16's, 2.1.0).
         bool ok = false;
-        int value = parseHexByte(m_crcPolyEdit->text(), &ok);
+        int value = parseHexWord(m_crcPolyEdit->text(), &ok);
         if (ok)
             m_section.crcPolynomial = value;
-        value = parseHexByte(m_crcInitEdit->text(), &ok);
+        value = parseHexWord(m_crcInitEdit->text(), &ok);
         if (ok)
             m_section.crcInitValue = value;
-        value = parseHexByte(m_crcXorEdit->text(), &ok);
+        value = parseHexWord(m_crcXorEdit->text(), &ok);
         if (ok)
             m_section.crcFinalXor = value;
         m_section.crcRefIn = m_crcRefInCheck->isChecked();
         m_section.crcRefOut = m_crcRefOutCheck->isChecked();
+        // The checksum rule (2.1.0).
+        m_section.crcAlgorithm = m_crcAlgoCombo->currentData().toInt();
+        m_section.crcWidth = m_crcWidthSpin->value();
+        m_section.crcBitOffset = m_crcBitSpin->value();
+        m_section.crcNegate = m_crcNegateCheck->isChecked();
+        m_section.crcNibbles = m_crcNibblesCheck->isChecked();
+        QList<int> ids;
+        if (parseDataIds(m_crcDataIdsEdit->text(), &ids))
+            m_section.crcDataIds = ids;
 
         QList<CommsSection::CrcElement> elements;
         ensureCrcRows(m_crcCountSpin->value());
@@ -1807,6 +2639,11 @@ void SectionEditorDialog::syncParametersFromUi()
             } else if (e.type == CommsSection::CrcElement::DataRun) {
                 e.value = row.runFirst->currentData().toInt();
                 e.last = row.runLast->currentData().toInt();
+            } else if (e.type == CommsSection::CrcElement::Length) {
+                e.value = 0; // the frame's own length: nothing to choose
+            } else if (e.type == CommsSection::CrcElement::DataId) {
+                e.value = row.dataIdByte->currentData().toInt();
+                e.highNibble = row.dataIdNibble->currentData().toBool();
             } else {
                 e.value = row.data->currentData().toInt();
             }
@@ -1999,10 +2836,15 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
         m_crcByteModel->appendRow(item);
     }
 
-    auto *paramGroup = new QGroupBox(tr("CRC8 Checksum"));
+    auto *paramGroup = new QGroupBox(tr("Checksum"));
     auto *grid = new QGridLayout(paramGroup);
     grid->setColumnStretch(1, 1);
     int r = 0;
+    // THE CHECKSUM RULE (a CAN Triple 2.0 from 2.1.0): beside a CRC-8 at a
+    // byte, a CRC-16, a SUM or an XOR of 4..16 bits at any bit, negated, of
+    // nibbles, with the frame's length and a Data ID among its elements.
+    const bool rule = targetHas(target, TargetFeature::ChecksumAlgorithms);
+    const QString lacksRule = targetLacksText(target, TargetFeature::ChecksumAlgorithms);
 
     // Channel + Select… — the AddChannelDialog pattern, and its rule with it:
     // the box DISPLAYS "Name Unit" and REMEMBERS the bare name, so it is set
@@ -2021,7 +2863,86 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
     grid->addWidget(m_crcSelectButton, r, 3);
     ++r;
 
-    grid->addWidget(new QLabel(tr("CRC8 Byte Location :")), r, 0);
+    grid->addWidget(new QLabel(tr("Algorithm :")), r, 0);
+    {
+        auto *algoRow = new QHBoxLayout;
+        m_crcAlgoCombo = new QComboBox;
+        m_crcAlgoCombo->addItem(tr("CRC"), int(CHKALGO_CRC));
+        m_crcAlgoCombo->addItem(tr("Sum"), int(CHKALGO_SUM));
+        m_crcAlgoCombo->addItem(tr("XOR"), int(CHKALGO_XOR));
+        // Index is the algorithm; SUM and XOR greyed where the target lacks them,
+        // unless the section already uses one.
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_crcAlgoCombo->model()))
+            for (int a = CHKALGO_SUM; a <= CHKALGO_XOR; ++a)
+                if (!rule && m_section.crcAlgorithm != a) {
+                    model->item(a)->setEnabled(false);
+                    model->item(a)->setToolTip(lacksRule);
+                }
+        m_crcAlgoCombo->setCurrentIndex(qBound(0, m_section.crcAlgorithm, int(CHKALGO_XOR)));
+        m_crcAlgoCombo->setToolTip(
+            tr("CRC: the polynomial division below, 8 or 16 bits. Sum: the elements' bytes "
+               "added up from the start value. XOR: XORed together from it."));
+        algoRow->addWidget(m_crcAlgoCombo);
+        algoRow->addSpacing(12);
+        algoRow->addWidget(new QLabel(tr("Width :")));
+        m_crcWidthSpin = new QSpinBox;
+        m_crcWidthSpin->setSuffix(tr(" bits"));
+        algoRow->addWidget(m_crcWidthSpin);
+        algoRow->addSpacing(12);
+        m_crcNegateCheck = new QCheckBox(tr("Negate"));
+        m_crcNegateCheck->setChecked(m_section.crcNegate);
+        m_crcNegateCheck->setToolTip(rule ? tr("A Sum or an XOR negated (two's complement) "
+                                               "before the final XOR: Honda's 8 minus the sum "
+                                               "is a negated Sum from 8.")
+                                          : lacksRule);
+        algoRow->addWidget(m_crcNegateCheck);
+        m_crcNibblesCheck = new QCheckBox(tr("Nibbles"));
+        m_crcNibblesCheck->setChecked(m_section.crcNibbles);
+        m_crcNibblesCheck->setToolTip(rule ? tr("A Sum or an XOR of each byte's two nibbles "
+                                                "rather than of whole bytes.")
+                                           : lacksRule);
+        algoRow->addWidget(m_crcNibblesCheck);
+        algoRow->addStretch();
+        grid->addLayout(algoRow, r, 1, 1, 3);
+        // A CRC is 8 or 16 bits; a Sum or an XOR 4 to 16 (where the target runs
+        // them: 8 elsewhere). The width decides how many digits the constants
+        // show, and the map's shading follows it.
+        const auto fitWidth = [this, rule]() {
+            const bool crc = m_crcAlgoCombo->currentData().toInt() == CHKALGO_CRC;
+            const QSignalBlocker blocked(m_crcWidthSpin);
+            const int was = m_crcWidthSpin->value();
+            if (crc) {
+                m_crcWidthSpin->setRange(8, (rule || m_section.crcWidth > 8) ? 16 : 8);
+                m_crcWidthSpin->setSingleStep(8);
+                m_crcWidthSpin->setValue(was > 8 ? 16 : 8);
+            } else {
+                m_crcWidthSpin->setRange(4, 16);
+                m_crcWidthSpin->setSingleStep(1);
+                m_crcWidthSpin->setValue(qBound(4, was, 16));
+            }
+        };
+        m_crcWidthSpin->setRange(4, 16);
+        m_crcWidthSpin->setValue(m_section.crcWidth);
+        fitWidth();
+        connect(m_crcAlgoCombo, &QComboBox::currentIndexChanged, this, [this, fitWidth]() {
+            fitWidth();
+            applyCrcEnablement(protocolFieldsEnabled());
+            refreshBitTable();
+        });
+        connect(m_crcWidthSpin, &QSpinBox::valueChanged, this, [this]() {
+            const bool wide = m_crcWidthSpin->value() > 8;
+            reformatHexWordEdit(m_crcPolyEdit, m_section.crcPolynomial, wide);
+            reformatHexWordEdit(m_crcInitEdit, m_section.crcInitValue, wide);
+            reformatHexWordEdit(m_crcXorEdit, m_section.crcFinalXor, wide);
+            refreshBitTable();
+        });
+        m_crcWidthSpin->setToolTip(rule ? tr("How many bits the checksum is: a CRC 8 or 16, "
+                                             "a Sum or an XOR 4 to 16.")
+                                        : lacksRule);
+    }
+    ++r;
+
+    grid->addWidget(new QLabel(tr("Byte Location :")), r, 0);
     m_crcByteCombo = new QComboBox;
     // "Byte N" — the same words the frame map's row headers use, because this
     // combo and the map's shaded row are one fact in two places.
@@ -2037,7 +2958,28 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
     // catches up on OK would defeat the point of shading it at all.
     connect(m_crcByteCombo, &QComboBox::currentIndexChanged, this,
             &SectionEditorDialog::refreshBitTable);
-    grid->addWidget(m_crcByteCombo, r, 1);
+    {
+        auto *placeRow = new QHBoxLayout;
+        placeRow->addWidget(m_crcByteCombo);
+        placeRow->addWidget(new QLabel(tr("Bit :")));
+        // Where in the byte its least significant bit is (2.1.0): a nibble in
+        // a byte's high half is bit 4. In the message's byte order (Parameters
+        // > Alignment) when it is wider than what is left of the byte.
+        m_crcBitSpin = new QSpinBox;
+        m_crcBitSpin->setRange(0, 7);
+        m_crcBitSpin->setValue(qBound(0, m_section.crcBitOffset, 7));
+        m_crcBitSpin->setToolTip(
+            rule ? tr("The bit of that byte the checksum's least significant bit is in: 0 for "
+                      "a checksum filling the byte, 4 for one in its high nibble. Wider than "
+                      "the rest of the byte, it runs on in the message's byte order, as a "
+                      "channel does.")
+                 : lacksRule);
+        connect(m_crcBitSpin, &QSpinBox::valueChanged, this,
+                &SectionEditorDialog::refreshBitTable);
+        placeRow->addWidget(m_crcBitSpin);
+        placeRow->addStretch();
+        grid->addLayout(placeRow, r, 1, 1, 3);
+    }
     ++r;
 
     // Polynomial / Init / Final XOR: the standard CRC-8 parameterisation, as
@@ -2046,32 +2988,37 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
     // The fallback is a pointer-to-member so editingFinished reformats against
     // the value the SECTION currently holds (which syncParametersFromUi keeps
     // fresh), the same recovery reformatAddress gives the base address.
+    // Up to four digits from 2.1.0: a CRC-16's constants (0x1021), shown with
+    // four where the rule is wider than 8 bits.
     const auto addHexRow = [&](const QString &label, const QString &tip,
                                int CommsSection::*field) {
         grid->addWidget(new QLabel(label), r, 0);
         auto *edit = new QLineEdit;
         edit->setValidator(new QRegularExpressionValidator(
-            QRegularExpression(QStringLiteral("(0[xX])?[0-9A-Fa-f]{1,2}")), this));
+            QRegularExpression(QStringLiteral("(0[xX])?[0-9A-Fa-f]{1,4}")), this));
         edit->setToolTip(tip);
-        reformatHexByteEdit(edit, m_section.*field); // initial fill, canonical 0xNN
-        connect(edit, &QLineEdit::editingFinished, this,
-                [this, edit, field]() { reformatHexByteEdit(edit, m_section.*field); });
+        reformatHexWordEdit(edit, m_section.*field, m_section.crcWidth > 8); // initial fill
+        connect(edit, &QLineEdit::editingFinished, this, [this, edit, field]() {
+            reformatHexWordEdit(edit, m_section.*field, m_crcWidthSpin->value() > 8);
+        });
         grid->addWidget(edit, r, 1);
         ++r;
         return edit;
     };
     m_crcPolyEdit = addHexRow(
-        tr("CRC8 Polynomial :"),
-        tr("The generator polynomial with the x^8 term implicit — the firmware's "
-           "convention. 0x1D is SAE J1850, 0x07 is plain CCITT."),
+        tr("Polynomial :"),
+        tr("A CRC's generator polynomial with the top term implicit — the firmware's "
+           "convention. 0x1D is SAE J1850, 0x07 plain CCITT, 0x2F AUTOSAR; for a 16-bit CRC "
+           "0x1021 is CCITT and 0x8005 the IBM/ARC one. A Sum or an XOR has none."),
         &CommsSection::crcPolynomial);
     m_crcInitEdit = addHexRow(tr("Init Value :"),
-                              tr("The register's starting value. SAE J1850 uses 0xFF, "
-                                 "plain CCITT uses 0x00."),
+                              tr("The register's starting value: a CRC's seed, a Sum's or an "
+                                 "XOR's start. SAE J1850 uses 0xFF, plain CCITT 0x00."),
                               &CommsSection::crcInitValue);
     m_crcXorEdit = addHexRow(tr("Final XOR :"),
-                             tr("XORed onto the register after the last element. SAE "
-                                "J1850 uses 0xFF, plain CCITT uses 0x00."),
+                             tr("XORed onto the result after the last element (and, for a "
+                                "negated Sum or XOR, after the negation). SAE J1850 uses 0xFF, "
+                                "plain CCITT 0x00."),
                              &CommsSection::crcFinalXor);
 
     grid->addWidget(new QLabel(tr("Ref In :")), r, 0);
@@ -2086,6 +3033,23 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
     m_crcRefOutCheck->setToolTip(tr("Reflect the register before the final XOR."));
     m_crcRefOutCheck->setChecked(m_section.crcRefOut);
     grid->addWidget(m_crcRefOutCheck, r, 1);
+    ++r;
+
+    // THE DATA ID LIST (2.1.0; AUTOSAR E2E profile 2, VW's MQB): sixteen bytes,
+    // one for each value of the frame's 4-bit counter, the one a Data ID
+    // element picks. Shown while an element is a Data ID (applyCrcEnablement).
+    m_crcDataIdsLabel = new QLabel(tr("Data IDs :"));
+    grid->addWidget(m_crcDataIdsLabel, r, 0);
+    m_crcDataIdsEdit = new QLineEdit(dataIdsText(m_section.crcDataIds));
+    m_crcDataIdsEdit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9A-Fa-f ]{0,47}")), this));
+    m_crcDataIdsEdit->setPlaceholderText(
+        QStringLiteral("00 11 22 33 44 55 66 77 88 99 AA BB CC DD EE FF"));
+    m_crcDataIdsEdit->setToolTip(
+        tr("Sixteen bytes in hex, the Data ID for counter value 0 first: the one a Data ID "
+           "element feeds is picked by the counter in the frame, as AUTOSAR's E2E profile 2 "
+           "and VW's MQB checksums do. IDs not given are 0."));
+    grid->addWidget(m_crcDataIdsEdit, r, 1, 1, 3);
     ++r;
 
     layout->addWidget(paramGroup);
@@ -2104,19 +3068,21 @@ void SectionEditorDialog::buildCrcTab(QWidget *page)
     // it is a half-finished recipe, the mapper transports it). A fresh section
     // therefore opens with no element rows, and rows appear as a count is
     // typed.
+    // No arrows, and at least four digits wide so "70" types comfortably:
+    // both are the application's rule (field_widths.h).
     m_crcCountSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    // Stripped of its buttons the spin box's width hint collapses to a slot
-    // barely one digit wide. Sized off the font rather than in pixels so "70"
-    // types comfortably at any DPI.
-    m_crcCountSpin->setMinimumWidth(
-        m_crcCountSpin->fontMetrics().horizontalAdvance(QStringLiteral("000")) + 24);
     m_crcCountSpin->setValue(qBound(0, int(m_section.crcElements.size()), m_crcMaxElements));
-    m_crcCountSpin->setToolTip(
-        tr("How many of the element rows below feed the checksum, in order: up to %1 "
-           "here. An ID, Data or Raw Value element contributes one byte; on a CAN "
-           "Triple 2.0, ID (Whole) contributes the identifier's bytes and Data Run a "
-           "range of the frame's bytes, and a rule takes up to 70 elements.")
-            .arg(m_crcMaxElements));
+    {
+        QString tip = tr("How many of the element rows below feed the checksum, in order: up to %1 "
+                         "here. An ID, Data or Raw Value element contributes one byte; on a CAN "
+                         "Triple 2.0, ID (Whole) contributes the identifier's bytes and Data Run a "
+                         "range of the frame's bytes, and a rule takes up to 70 elements.")
+                          .arg(m_crcMaxElements);
+        if (!targetHas(target, TargetFeature::Crc8LongRules))
+            tip += tr("\n\nMore than %1: ").arg(m_crcMaxElements)
+                   + targetLacksText(target, TargetFeature::Crc8LongRules);
+        m_crcCountSpin->setToolTip(tip);
+    }
     connect(m_crcCountSpin, &QSpinBox::valueChanged, this, [this](int count) {
         ensureCrcRows(count);
         applyCrcEnablement(protocolFieldsEnabled());
@@ -2182,21 +3148,33 @@ void SectionEditorDialog::ensureCrcRows(int count)
         row.type->addItem(tr("Raw Value"), int(CommsSection::CrcElement::Raw));
         row.type->addItem(tr("ID (Whole)"), int(CommsSection::CrcElement::IdAll));
         row.type->addItem(tr("Data Run"), int(CommsSection::CrcElement::DataRun));
-        // The last two are the CAN Triple 2.0's (its capacity report says so): a
-        // firmware without them skips the element and stamps a different CRC.
-        // Greyed where the target lacks them rather than left out, so an item's
-        // index stays its type, and a section that already uses one shows it.
+        // 2.1.0: the frame's length in bytes (Toyota's), and the Data ID the
+        // frame's counter picks from the list above (AUTOSAR E2E profile 2).
+        row.type->addItem(tr("Frame Length"), int(CommsSection::CrcElement::Length));
+        row.type->addItem(tr("Data ID"), int(CommsSection::CrcElement::DataId));
+        // Past the first three, the CAN Triple 2.0's (its capacity report says
+        // so): a firmware without them skips the element and stamps a different
+        // CRC. Greyed where the target lacks them rather than left out, so an
+        // item's index stays its type, and a section that already uses one
+        // shows it.
         if (auto *model = qobject_cast<QStandardItemModel *>(row.type->model())) {
-            const QString needs =
-                tr("Needs a CAN Triple 2.0: choose one as the target, or connect one.");
-            if (!target.crc8WholeId()) {
+            if (!targetHas(target, TargetFeature::Crc8WholeId)) {
                 model->item(int(CommsSection::CrcElement::IdAll))->setEnabled(false);
-                model->item(int(CommsSection::CrcElement::IdAll))->setToolTip(needs);
+                model->item(int(CommsSection::CrcElement::IdAll))
+                    ->setToolTip(targetLacksText(target, TargetFeature::Crc8WholeId));
             }
-            if (!target.crc8DataRuns()) {
+            if (!targetHas(target, TargetFeature::Crc8DataRuns)) {
                 model->item(int(CommsSection::CrcElement::DataRun))->setEnabled(false);
-                model->item(int(CommsSection::CrcElement::DataRun))->setToolTip(needs);
+                model->item(int(CommsSection::CrcElement::DataRun))
+                    ->setToolTip(targetLacksText(target, TargetFeature::Crc8DataRuns));
             }
+            if (!targetHas(target, TargetFeature::ChecksumAlgorithms))
+                for (const int t : {int(CommsSection::CrcElement::Length),
+                                    int(CommsSection::CrcElement::DataId)}) {
+                    model->item(t)->setEnabled(false);
+                    model->item(t)->setToolTip(
+                        targetLacksText(target, TargetFeature::ChecksumAlgorithms));
+                }
         }
         row.type->setSizeAdjustPolicy(QComboBox::AdjustToContents);
         m_crcRowsGrid->addWidget(row.type, i, 1);
@@ -2276,6 +3254,26 @@ void SectionEditorDialog::ensureCrcRows(int count)
         runRow->addWidget(row.runLast);
         runRow->addStretch();
         row.stack->addWidget(runPage);
+        // Frame Length: nothing to choose — the frame's own length in bytes.
+        row.stack->addWidget(new QWidget);
+        // Data ID: the byte the frame's 4-bit counter is in, and which nibble.
+        auto *dataIdPage = new QWidget;
+        auto *dataIdRow = new QHBoxLayout(dataIdPage);
+        dataIdRow->setContentsMargins(0, 0, 0, 0);
+        row.dataIdByte = new QComboBox;
+        row.dataIdByte->setModel(m_crcByteModel);
+        row.dataIdNibble = new QComboBox;
+        row.dataIdNibble->addItem(tr("Low Nibble"), false);
+        row.dataIdNibble->addItem(tr("High Nibble"), true);
+        const QString dataIdTip = tr("Where the frame's 4-bit counter is: its value picks the "
+                                     "Data ID fed, from the list above.");
+        for (QComboBox *c : {row.dataIdByte, row.dataIdNibble}) {
+            c->setToolTip(dataIdTip);
+            c->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+            dataIdRow->addWidget(c);
+        }
+        dataIdRow->addStretch();
+        row.stack->addWidget(dataIdPage);
         m_crcRowsGrid->addWidget(row.stack, i, 2);
 
         // Every side is primed, not only the one the type names: the element's
@@ -2302,8 +3300,13 @@ void SectionEditorDialog::ensureCrcRows(int count)
                 : qBound(0, m_section.messageLengthBytes - 1, maxByte));
         reformatHexByteEdit(row.raw,
                             initial.type == CommsSection::CrcElement::Raw ? initial.value : 0);
+        row.dataIdByte->setCurrentIndex(
+            initial.type == CommsSection::CrcElement::DataId ? qBound(0, initial.value, maxByte)
+                                                             : 0);
+        row.dataIdNibble->setCurrentIndex(
+            initial.type == CommsSection::CrcElement::DataId && initial.highNibble ? 1 : 0);
 
-        const int typeIndex = qBound(0, initial.type, int(CommsSection::CrcElement::DataRun));
+        const int typeIndex = qBound(0, initial.type, int(CommsSection::CrcElement::DataId));
         row.type->setCurrentIndex(typeIndex);
         row.stack->setCurrentIndex(typeIndex);
         m_crcRows.append(row);
@@ -2316,8 +3319,10 @@ void SectionEditorDialog::ensureCrcRows(int count)
                                 && elems.at(i).type == CommsSection::CrcElement::Raw;
             reformatHexByteEdit(m_crcRows[i].raw, wasRaw ? elems.at(i).value : 0);
         });
-        connect(row.type, &QComboBox::currentIndexChanged, this,
-                [this, i](int index) { m_crcRows[i].stack->setCurrentIndex(index); });
+        connect(row.type, &QComboBox::currentIndexChanged, this, [this, i](int index) {
+            m_crcRows[i].stack->setCurrentIndex(index);
+            applyCrcEnablement(protocolFieldsEnabled()); // the Data ID list's row
+        });
     }
     // The vertical twin of the trailing stretch column: with most rows hidden
     // behind a low Element Count, the viewport's spare height pools in this
@@ -2363,14 +3368,32 @@ void SectionEditorDialog::applyCrcEnablement(bool editable)
     m_crcChannelEdit->setEnabled(live);
     m_crcSelectButton->setEnabled(live);
     m_crcByteCombo->setEnabled(live);
-    m_crcPolyEdit->setEnabled(live);
+    // The checksum rule's controls (2.1.0): live where the target runs it, or
+    // where the section already uses one, so it can be moved back off it.
+    const bool rule = targetHas(m_config->capacity(), TargetFeature::ChecksumAlgorithms);
+    const bool crc = m_crcAlgoCombo->currentData().toInt() == CHKALGO_CRC;
+    m_crcAlgoCombo->setEnabled(live);
+    m_crcWidthSpin->setEnabled(live && (rule || m_crcWidthSpin->value() != 8));
+    m_crcBitSpin->setEnabled(live && (rule || m_crcBitSpin->value() != 0));
+    m_crcNegateCheck->setEnabled(live && !crc && (rule || m_crcNegateCheck->isChecked()));
+    m_crcNibblesCheck->setEnabled(live && !crc && (rule || m_crcNibblesCheck->isChecked()));
+    m_crcPolyEdit->setEnabled(live && crc);
     m_crcInitEdit->setEnabled(live);
     m_crcXorEdit->setEnabled(live);
-    m_crcRefInCheck->setEnabled(live);
-    m_crcRefOutCheck->setEnabled(live);
+    m_crcRefInCheck->setEnabled(live && crc);
+    m_crcRefOutCheck->setEnabled(live && crc);
     m_crcCountSpin->setEnabled(live);
     const int count = m_crcCountSpin->value();
     ensureCrcRows(count);
+    // The Data ID list's row, while an element in use is a Data ID.
+    bool usesDataId = false;
+    for (int i = 0; i < qMin(count, int(m_crcRows.size())); ++i)
+        usesDataId = usesDataId
+                     || m_crcRows.at(i).type->currentData().toInt()
+                            == int(CommsSection::CrcElement::DataId);
+    m_crcDataIdsLabel->setVisible(usesDataId);
+    m_crcDataIdsEdit->setVisible(usesDataId);
+    m_crcDataIdsEdit->setEnabled(live);
     for (int i = 0; i < m_crcRows.size(); ++i) {
         // Rows past Element Count are not shown at all — the tab presents
         // exactly the recipe's length, because only the first `count` rows are
@@ -2454,8 +3477,21 @@ void SectionEditorDialog::refreshBitTable()
     // frame, and shading it here would claim bits this variant leaves free.
     CommsSection probe = m_section;
     probe.device = device;
+    probe.alignment = alignment;
     if (crcByte >= 0)
         probe.crcByteLocation = crcByte;
+    // The checksum rule's width and bit, and the alive counter (2.1.0), from
+    // their widgets too, so the shading follows them as they are typed.
+    if (m_crcAlgoCombo) {
+        probe.crcAlgorithm = m_crcAlgoCombo->currentData().toInt();
+        probe.crcWidth = m_crcWidthSpin->value();
+        probe.crcBitOffset = m_crcBitSpin->value();
+    }
+    if (m_counterCheck) {
+        probe.counterEnabled = m_counterCheck->isChecked();
+        probe.counterStartBit = m_counterStartSpin->value();
+        probe.counterBits = m_counterBitsSpin->value();
+    }
     const int reservedIdent = m_section.compound ? currentIdentRole() : -1;
     m_bitTable->setReservedBits(reservedBits(probe, reservedIdent));
     m_bitTable->setFrame(frameRows, alignment, byteCount, length);
@@ -2479,8 +3515,17 @@ void SectionEditorDialog::refreshBitTable()
     // The legend for the shaded byte. In the TITLE, not only the cell tooltips:
     // a tooltip explains a cell after the user wonders about it, and the one job
     // of the marking is to be understood before a channel lands there.
-    if (crcByte >= 0)
-        title += tr("  ·  CRC8 stamped into Byte %1").arg(crcByte);
+    if (crcByte >= 0) {
+        const QList<int> stamped = checksumBitPositions(probe);
+        title += (stamped.size() == 8 && probe.crcBitOffset == 0)
+                     ? tr("  ·  checksum stamped into Byte %1").arg(crcByte)
+                     : tr("  ·  %1-bit checksum from Byte %2 bit %3")
+                           .arg(stamped.size())
+                           .arg(crcByte)
+                           .arg(probe.crcBitOffset);
+    }
+    if (transmit && probe.counterEnabled)
+        title += tr("  ·  alive counter from bit %1").arg(probe.counterStartBit);
     // The same argument as the CRC legend: a tooltip explains a cell after the
     // user wonders about it, and the one job of marking the selector is to be
     // understood before a channel lands on it.
@@ -2944,13 +3989,114 @@ void SectionEditorDialog::accept()
             return;
         }
     }
-    if (!relay && !udsSection
+    // A diagnostic answer (2.1.0): its request, its first bytes and its
+    // addresses; its channel bytes are cut into frames whatever their number, so
+    // 0 to 64 on a classic bus too.
+    const bool diagAnswer = (SectionDevice(m_deviceCombo->currentData().toInt())
+                                 == SectionDevice::TransmitMessage
+                             || SectionDevice(m_deviceCombo->currentData().toInt())
+                                    == SectionDevice::TransmitCrc8)
+                            && chosenTxMode() == CommsSection::TxMode::OnRequest;
+    if (diagAnswer) {
+        bool ok = false;
+        const QByteArray request = udsParseHex(m_diagRequestEdit->text(), &ok);
+        if (!ok || request.isEmpty() || request.size() > DIAG_REQUEST_MAX) {
+            QMessageBox::warning(this, windowTitle(),
+                                 tr("Enter the request it answers as hex bytes, the service "
+                                    "first (e.g. 01 0C): 1 to 7 bytes."));
+            m_tabs->setCurrentIndex(0);
+            m_diagRequestEdit->setFocus();
+            return;
+        }
+        const QByteArray fixed = udsParseHex(m_diagFixedEdit->text(), &ok);
+        if ((!ok && !m_diagFixedEdit->text().trimmed().isEmpty())
+            || fixed.size() > UDS_REQUEST_MAX - request.size()) {
+            QMessageBox::warning(this, windowTitle(),
+                                 tr("Enter the answer's first bytes as hex bytes (e.g. 41 0C): "
+                                    "at most %1 with a request of %2.")
+                                     .arg(UDS_REQUEST_MAX - request.size())
+                                     .arg(request.size()));
+            m_tabs->setCurrentIndex(0);
+            m_diagFixedEdit->setFocus();
+            return;
+        }
+        for (QLineEdit *edit : {m_diagAddressEdit, m_diagFunctionalEdit}) {
+            if (edit == m_diagFunctionalEdit && !m_diagFunctionalCheck->isChecked())
+                continue;
+            QString t = edit->text();
+            if (t.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+                t = t.mid(2);
+            bool idOk = false;
+            t.toUInt(&idOk, 16);
+            if (!idOk) {
+                QMessageBox::warning(this, windowTitle(),
+                                     tr("Enter the request's identifier in hexadecimal (e.g. "
+                                        "0x7E0, 0x7DF)."));
+                m_tabs->setCurrentIndex(0);
+                edit->setFocus();
+                return;
+            }
+        }
+        if (!lengthOk || length < 0 || length > 64) {
+            QMessageBox::warning(this, windowTitle(),
+                                 tr("Channel bytes must be 0 to 64: the bytes of channels after "
+                                    "the answer's first bytes."));
+            m_tabs->setCurrentIndex(0);
+            m_lengthEdit->setFocus();
+            return;
+        }
+    }
+    if (!relay && !udsSection && !diagAnswer
         && (!lengthOk || (fd ? !kFdLengths.contains(length) : (length < 0 || length > 8)))) {
         QMessageBox::warning(this, windowTitle(),
                              fd ? tr("Message length must be 0–8, 12, 16, 20, 24, 32, 48 or "
                                      "64 bytes for a CAN FD frame.")
                                 : tr("Message length must be 0 to 8 bytes (enable CAN FD for "
                                      "longer frames)."));
+        return;
+    }
+    // The rate or period as typed (any transmit period, 1.3.0), where it is read.
+    if (m_rateCombo->isEnabled()) {
+        int rate = 0, period = 0;
+        if (!parseRateText(m_rateCombo->currentText(), &rate, &period)) {
+            QMessageBox::warning(this, windowTitle(),
+                                 tr("Enter the transmit rate as a rate (50 Hz, 12.5 Hz) or a "
+                                    "period (40 ms): 5 ms to 65,535 ms, at most 200 Hz."));
+            m_tabs->setCurrentIndex(0);
+            m_rateCombo->setFocus();
+            return;
+        }
+    }
+    // A received identifier's mask (2.1.0), when it is used. By the device and
+    // the box, not by visibility: a page that is not the current tab is hidden.
+    const auto acceptDevice = SectionDevice(m_deviceCombo->currentData().toInt());
+    if (acceptDevice == SectionDevice::ReceiveMessage && m_rxMaskCheck->isChecked()) {
+        QString mt = m_rxMaskEdit->text();
+        if (mt.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+            mt = mt.mid(2);
+        bool ok = false;
+        mt.toUInt(&ok, 16);
+        if (!ok) {
+            QMessageBox::warning(this, windowTitle(),
+                                 tr("Enter the identifier mask in hexadecimal (e.g. 0x03FFFF00)."));
+            m_tabs->setCurrentIndex(0);
+            m_rxMaskEdit->setFocus();
+            return;
+        }
+    }
+    // The Data ID list (2.1.0), when an element reads it.
+    bool readsDataIds = false;
+    if (acceptDevice == SectionDevice::TransmitCrc8)
+        for (int i = 0; i < qMin(m_crcCountSpin->value(), int(m_crcRows.size())); ++i)
+            readsDataIds = readsDataIds
+                           || m_crcRows.at(i).type->currentData().toInt()
+                                  == int(CommsSection::CrcElement::DataId);
+    if (readsDataIds && !parseDataIds(m_crcDataIdsEdit->text(), nullptr)) {
+        QMessageBox::warning(this, windowTitle(),
+                             tr("Enter the Data IDs as up to sixteen bytes of hex, the one for "
+                                "counter value 0 first (e.g. 00 11 22 …)."));
+        m_tabs->setCurrentIndex(2);
+        m_crcDataIdsEdit->setFocus();
         return;
     }
     // Transmit CRC8: only what this dialog's own widgets can answer. The model's
@@ -2970,13 +4116,36 @@ void SectionEditorDialog::accept()
         if (crcByte >= length) {
             QMessageBox::warning(
                 this, windowTitle(),
-                tr("The CRC8 byte location is Byte %1, but the message is only %2 byte(s) "
-                   "long — there is no such byte to stamp the checksum into.")
+                tr("The checksum's byte location is Byte %1, but the message is only %2 "
+                   "byte(s) long — there is no such byte to stamp the checksum into.")
                     .arg(crcByte)
                     .arg(length));
             m_tabs->setCurrentIndex(2);
             m_crcByteCombo->setFocus();
             return;
+        }
+        // Its constants fit its width (2.1.0: up to 16 bits).
+        const int width = m_crcAlgoCombo->currentData().toInt() == CHKALGO_CRC
+                              ? (m_crcWidthSpin->value() > 8 ? 16 : 8)
+                              : m_crcWidthSpin->value();
+        const int top = width >= 16 ? 0xFFFF : (1 << width) - 1;
+        for (QLineEdit *edit : {m_crcPolyEdit, m_crcInitEdit, m_crcXorEdit}) {
+            if (!edit->isEnabled())
+                continue;
+            bool ok = false;
+            const int v = parseHexWord(edit->text(), &ok);
+            if (!ok || v > top) {
+                QMessageBox::warning(this, windowTitle(),
+                                     tr("Enter the checksum's polynomial, init value and final "
+                                        "XOR in hexadecimal, no wider than its %1 bits (at most "
+                                        "0x%2).")
+                                         .arg(width)
+                                         .arg(QString::number(top, 16).toUpper()));
+                m_tabs->setCurrentIndex(2);
+                edit->setFocus();
+                edit->selectAll();
+                return;
+            }
         }
         // Nearly unreachable — the validator filters and editingFinished
         // reformats — but Return inside a cleared field skips editingFinished

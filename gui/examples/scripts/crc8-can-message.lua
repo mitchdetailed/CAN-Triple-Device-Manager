@@ -9,11 +9,15 @@
 --
 -- WHY IT LOOKS LIKE THIS
 --
--- Two limits of the device VM shape the whole script, and both are worth
--- understanding before you adapt it.
+-- This script was written before scripts had bitwise operators, and is kept
+-- for the two techniques below. crc8-bitwise.lua computes the same checksum
+-- with & ~ << and a function, in one tick: start there for a new CRC.
 --
--- 1. THERE ARE NO BITWISE OPERATORS. No xor, no shifts, no masks. A CRC is
---    defined in terms of xor and shifts, so every one of them has to be built
+-- Two limits shaped the whole script, and both are worth understanding
+-- before you adapt it.
+--
+-- 1. IT USES NO BITWISE OPERATORS. No xor, no shifts, no masks. A CRC is
+--    defined in terms of xor and shifts, so every one of them is built
 --    out of arithmetic:
 --
 --      shift left by 1   ->  * 2

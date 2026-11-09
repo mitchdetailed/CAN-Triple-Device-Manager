@@ -29,6 +29,7 @@
 #include "../src/protocol/firmware_update.h"
 #include "../src/protocol/wire_structs.h"
 #include "../src/scripting/script_simulator.h"
+#include "script_vm.h"
 
 extern "C" {
 extern const unsigned v2_cmd_fw_confirm;
@@ -45,6 +46,7 @@ extern const unsigned v2_app_max_size;
 extern const unsigned v2_bootloader_version;
 extern const unsigned v2_oldest_image_bootloader;
 extern const unsigned v2_product;
+extern const unsigned v2_hw_rev_source_record;
 unsigned v2_version_pack(unsigned major, unsigned minor, unsigned patch);
 extern const unsigned char *const v2_capacity_report;
 extern const unsigned v2_capacity_report_size;
@@ -103,6 +105,11 @@ extern const unsigned v2_crc8_record_size;
 extern const unsigned v2_script_budget;
 extern const unsigned v2_script_op_count;
 extern const unsigned char *const v2_script_costs;
+extern const unsigned v2_script_version;
+extern const unsigned v2_script_frame_first;
+extern const unsigned v2_script_frame_op_count;
+extern const unsigned char *const v2_script_frame_costs;
+extern const unsigned v2_script_frame_limits[4];
 extern const unsigned v2_retained_no_wear;
 extern const unsigned v2_retained_max;
 extern const unsigned v2_retained_interval_ms;
@@ -132,6 +139,55 @@ unsigned v2_sig_set_header(unsigned msg_and_flags, unsigned msg_idx, unsigned by
 unsigned v2_sig_msg_idx(unsigned msg_and_flags);
 extern const unsigned v2_retain_bits[2];
 unsigned v2_sig_set_bits_on(unsigned bits);
+extern const unsigned v2_lookup_cmds[4];
+extern const unsigned v2_lookup_tables[5];
+extern const unsigned v2_lookup_limits[4];
+extern const unsigned v2_lookup_types[8];
+extern const unsigned v2_lookup_flags[6];
+extern const unsigned v2_table_def_size;
+extern const unsigned v2_table_def_offsets[18];
+extern const unsigned v2_table_chunk_size;
+extern const unsigned v2_capacity_more_at;
+extern const unsigned v2_lookup_ceilings[2];
+extern const unsigned v2_capacity_math_at;
+extern const unsigned v2_math_ops[3];
+extern const unsigned v2_msgopt_cmds[2];
+extern const unsigned v2_msgopt_table[3];
+extern const unsigned v2_msgopt_flags[6];
+extern const unsigned v2_txmodes[4];
+extern const unsigned v2_msgopt_size;
+extern const unsigned v2_msgopt_offsets[14];
+extern const unsigned v2_chk[7];
+extern const unsigned v2_chk_elems[4];
+extern const unsigned v2_crc8_rule_offsets[5];
+unsigned v2_chk_algo_width(unsigned algo, unsigned bits);
+unsigned v2_chk_width(unsigned algo_width);
+extern const unsigned v2_control_can[2];
+extern const unsigned v2_sleep_devch[5];
+extern const unsigned v2_pid_cmds[2];
+extern const unsigned v2_pid_table[3];
+extern const unsigned v2_pid_flags[2];
+extern const unsigned v2_pid_size;
+extern const unsigned v2_pid_offsets[21];
+extern const unsigned v2_pid_report[4];
+extern const unsigned v2_script_table[3];
+extern const unsigned v2_gateway_can[5];
+extern const unsigned v2_crc8_algorithms;
+extern const unsigned v2_device_event_log;
+extern const unsigned v2_capacity_gateway_at[2];
+extern const unsigned v2_gateway_measures[3];
+extern const unsigned v2_memory_ops[5];
+extern const unsigned v2_diag[4];
+extern const unsigned v2_diag_functional_at;
+extern const unsigned v2_diag_pending_at;
+extern const unsigned v2_uds_request_channels;
+extern const unsigned v2_evlog_cmds[3];
+extern const unsigned v2_evlog_kinds[13];
+unsigned v2_evlog_version(unsigned major, unsigned minor, unsigned patch);
+extern const unsigned v2_evlog_header[6];
+extern const unsigned v2_evlog_record[8];
+unsigned v2_table_layout(const void *def, unsigned *x_off, unsigned *y_off, unsigned *z_off,
+                         unsigned *value_off);
 }
 
 namespace {
@@ -244,6 +300,8 @@ void testMirror()
               == v2_oldest_image_bootloader,
           "the oldest 2.0 image the unit takes");
     CHECK(unsigned(FW_PRODUCT_CAN_TRIPLE_2) == v2_product, "the 2.0's product id");
+    CHECK(unsigned(ct::HW_REV_SOURCE_RECORD) == v2_hw_rev_source_record,
+          "a board revision read from the OTP record's HW Version");
 
     CHECK(ct::FirmwareImage::packedVersionText(v2_version_pack(2, 0, 1))
               == QStringLiteral("2.0.1"),
@@ -496,11 +554,12 @@ void testCrc8Features()
               && ct::CRC8_IDALL_LSB_FIRST == v2_crc8_idall[1],
           "the whole identifier's spelling");
     CHECK(unsigned(ct::CRC8_V2_RECORD_ELEMENTS) == v2_crc8_record_elements
-              && unsigned(ct::V2_CRC8_BYTES + ct::V2_CRC8_VALUES_BYTES) == v2_crc8_record_size
+              && unsigned(ct::V2_CRC8_V26_BYTES) == v2_crc8_record_size
               && unsigned(ct::CRC8_MAX_RULE_ELEMENTS) == v2_crc8_max_rule_elements
               && unsigned(ct::CRC8FLAG_CONTINUATION) == v2_crc8_continuation,
-          "the 2.0's CRC8 record: 8 elements in 26 bytes, two runs of the 1.x one, and rules "
-          "of up to 70 in continuation records");
+          "the 2.0's CRC8 record: 8 elements in 32 bytes, three runs of the Manager's (two of "
+          "the 1.x one, then the checksum rule's six), and rules of up to 70 in continuation "
+          "records");
 
     const QByteArray bytes(reinterpret_cast<const char *>(v2_capacity_report),
                            int(v2_capacity_report_size));
@@ -526,8 +585,9 @@ void testCrc8Features()
     qToLittleEndian<quint16>(quint16(60), sixty.data() + extAt);
     ct::DeviceCapacity earlier;
     CHECK(ct::parseCapacityReport(sixty, &earlier) && earlier.crc8Features == 0
-              && earlier.scriptCosts == cap.scriptCosts,
-          "a 60-byte extension states the script model and no CRC8 elements");
+              && earlier.scriptCosts == cap.scriptCosts.left(ct::CAPACITY_SCRIPT_OPS)
+              && earlier.scriptVersion == 1,
+          "a 60-byte extension states the script model, no frame opcodes and no CRC8 elements");
 }
 
 void testDeviceSettings()
@@ -742,7 +802,7 @@ void testCanFeatures()
               && ct::MSGRX_UDS_RESPONSE == v2_uds[4] && ct::CAPACITY_CAN_UDS_REQUESTS == v2_uds[5]
               && unsigned(ct::UDS_REQUEST_MAX) == v2_uds[6]
               && unsigned(ct::DeviceTable::Uds) == v2_uds[8]
-              && ct::DEVICE_TABLE_COUNT == int(v2_uds[8]) + 1,
+              && ct::DEVICE_TABLE_COUNT == int(v2_num_tables),
           "UDS requests: the commands, the record, the flags and the table");
     CHECK(cap.udsRequests() && cap.tables.size() > int(ct::DeviceTable::Uds)
               && cap.tables[int(ct::DeviceTable::Uds)].capacity == int(v2_uds[7])
@@ -772,10 +832,22 @@ void testScriptCostModel()
                            int(v2_capacity_report_size));
     ct::DeviceCapacity cap;
     CHECK(ct::parseCapacityReport(bytes, &cap), "the unit's report parses");
-    const QByteArray table(reinterpret_cast<const char *>(v2_script_costs),
-                           int(v2_script_op_count));
+    // The table the report states (0x00..0x2F), 1s up to the frame opcodes,
+    // and theirs (0x40.., bytecode version 2), at their opcodes.
+    QByteArray table(reinterpret_cast<const char *>(v2_script_costs), int(v2_script_op_count));
+    table.append(QByteArray(int(v2_script_frame_first) - table.size(), char(1)));
+    table.append(reinterpret_cast<const char *>(v2_script_frame_costs),
+                 int(v2_script_frame_op_count));
     CHECK(cap.scriptBudget == int(v2_script_budget), "the budget the firmware states");
     CHECK(cap.scriptCosts == table, "every opcode's cost, as script_vm.h has it");
+    CHECK(cap.scriptVersion == int(v2_script_version) && v2_script_version == 3
+              && cap.scriptFrames() && cap.scriptTables()
+              && cap.scriptMaxLinks == int(v2_script_frame_limits[0])
+              && cap.scriptMaxDepth == int(v2_script_frame_limits[1])
+              && cap.scriptMaxSends == int(v2_script_frame_limits[2])
+              && cap.scriptFramePool == int(v2_script_frame_limits[3]),
+          "bytecode version 3 (2 on 2.0.12; 3 reads lookup tables), and the frame buffers' "
+          "limits");
 
     ct::DeviceCapacity back;
     CHECK(ct::DeviceCapacity::fromJson(cap.toJson(), &back) && back.sameScriptModel(cap),
@@ -789,10 +861,13 @@ void testScriptCostModel()
         const ct::ScriptCostScope scope(cap);
         bool same = true;
         for (unsigned op = 0; op < 256; ++op) {
-            const unsigned want = op < v2_script_op_count ? v2_script_costs[op] : 1u;
+            const unsigned frame = op - v2_script_frame_first;
+            const unsigned want = op < v2_script_op_count ? v2_script_costs[op]
+                                  : frame < v2_script_frame_op_count ? v2_script_frame_costs[frame]
+                                                                      : 1u;
             same = same && ct::scriptOpCost(quint8(op)) == want;
         }
-        CHECK(same, "in force, every opcode costs what the unit charges, 1 past the table");
+        CHECK(same, "in force, every opcode costs what the unit charges, 1 past the tables");
         CHECK(ct::scriptTickBudget() == v2_script_budget, "and a tick stops at its budget");
         {
             const ct::ScriptCostScope inner(ct::DeviceCapacity::builtIn());
@@ -1030,6 +1105,489 @@ void testTxQueues()
           "the working memory with references, then the queues' floors on 4 bytes");
 }
 
+// Lookup tables of any shape (store v25): what the Manager mirrors of them,
+// against the 2.0 line's own headers, and its layout arithmetic against the
+// unit's for every count, type and decimal place a Def may carry, the ones the
+// unit refuses among them.
+void testLookupTables()
+{
+    std::printf("lookup tables of any shape (store v25)\n");
+    CHECK(ct::CMD_WRITE_TABLE_DEF == v2_lookup_cmds[0] && ct::CMD_READ_TABLE_DEF == v2_lookup_cmds[1]
+              && ct::CMD_WRITE_TABLE_DATA == v2_lookup_cmds[2]
+              && ct::CMD_READ_TABLE_DATA == v2_lookup_cmds[3],
+          "the commands");
+    CHECK(unsigned(ct::DeviceTable::TableDefs) == v2_lookup_tables[0]
+              && unsigned(ct::DeviceTable::TableData) == v2_lookup_tables[1]
+              && unsigned(ct::CAPACITY_MORE_TABLES) == v2_lookup_tables[4]
+              && v2_lookup_tables[0] == 16u && v2_lookup_tables[1] == 17u,
+          "the tables they are, the two after the sixteen, with their ceilings past them");
+    CHECK(unsigned(ct::TABLE_MAX_SITES) == v2_lookup_limits[0]
+              && unsigned(ct::TABLE_CHUNK_BYTES) == v2_lookup_limits[1]
+              && unsigned(ct::TABLE_MAX_DPS) == v2_lookup_limits[2]
+              && unsigned(ct::TABLE_NO_INPUT) == v2_lookup_limits[3],
+          "an axis's most sites, a chunk's bytes, the most decimal places, no input");
+    const unsigned types[8] = {ct::TABLE_TYPE_U8,  ct::TABLE_TYPE_S8,  ct::TABLE_TYPE_U16,
+                               ct::TABLE_TYPE_S16, ct::TABLE_TYPE_U32, ct::TABLE_TYPE_S32,
+                               ct::TABLE_TYPE_F32, ct::TABLE_TYPE_COUNT};
+    CHECK(std::memcmp(types, v2_lookup_types, sizeof(types)) == 0, "the number types");
+    CHECK(ct::TABLEFLAG_ACTIVE == v2_lookup_flags[0] && ct::TABLEFLAG_X_INTERP == v2_lookup_flags[1]
+              && ct::TABLEFLAG_Y_INTERP == v2_lookup_flags[2]
+              && ct::TABLEFLAG_Y_AXIS == v2_lookup_flags[3]
+              && ct::TABLEFLAG_Z_AXIS == v2_lookup_flags[4]
+              && ct::TABLEFLAG_Z_INTERP == v2_lookup_flags[5],
+          "the flags");
+    const unsigned defOffsets[18] = {
+        unsigned(offsetof(ct::TableDef, x_signal_idx)), unsigned(offsetof(ct::TableDef, y_signal_idx)),
+        unsigned(offsetof(ct::TableDef, z_signal_idx)), unsigned(offsetof(ct::TableDef, dest_signal_idx)),
+        unsigned(offsetof(ct::TableDef, first_chunk)),  unsigned(offsetof(ct::TableDef, chunk_count)),
+        unsigned(offsetof(ct::TableDef, flags)),        unsigned(offsetof(ct::TableDef, x_count)),
+        unsigned(offsetof(ct::TableDef, y_count)),      unsigned(offsetof(ct::TableDef, z_count)),
+        unsigned(offsetof(ct::TableDef, x_type)),       unsigned(offsetof(ct::TableDef, y_type)),
+        unsigned(offsetof(ct::TableDef, z_type)),       unsigned(offsetof(ct::TableDef, value_type)),
+        unsigned(offsetof(ct::TableDef, x_dps)),        unsigned(offsetof(ct::TableDef, y_dps)),
+        unsigned(offsetof(ct::TableDef, z_dps)),        unsigned(offsetof(ct::TableDef, value_dps)),
+    };
+    CHECK(sizeof(ct::TableDef) == v2_table_def_size
+              && std::memcmp(defOffsets, v2_table_def_offsets, sizeof(defOffsets)) == 0
+              && sizeof(ct::TableChunk) == v2_table_chunk_size,
+          "TableDef field by field, and TableChunk");
+    CHECK(offsetof(ct::CapacityExtension, ceiling_more) == v2_capacity_more_at
+              && sizeof(ct::CapacityExtension) == v2_capacity_ext_size,
+          "the ceilings past the sixteen where the report has them");
+
+    // The unit's own report: both tables, their default sizes and ceilings.
+    const QByteArray bytes(reinterpret_cast<const char *>(v2_capacity_report),
+                           int(v2_capacity_report_size));
+    ct::DeviceCapacity cap;
+    const int defs = int(ct::DeviceTable::TableDefs), data = int(ct::DeviceTable::TableData);
+    CHECK(ct::parseCapacityReport(bytes, &cap) && cap.flexibleTables()
+              && cap.tables.size() == ct::DEVICE_TABLE_COUNT
+              && cap.tables[defs].capacity == int(v2_lookup_tables[2])
+              && cap.tables[defs].itemSize == int(sizeof(ct::TableDef))
+              && cap.tables[data].capacity == int(v2_lookup_tables[3])
+              && cap.tables[data].itemSize == int(sizeof(ct::TableChunk)),
+          "the unit's report has both tables, at their default sizes");
+    CHECK(cap.limitOf(ct::DeviceTable::TableDefs) == int(v2_lookup_ceilings[0])
+              && cap.limitOf(ct::DeviceTable::TableData) == int(v2_lookup_ceilings[1]),
+          "and the most a plan may declare of each");
+    ct::DeviceCapacity back;
+    CHECK(ct::DeviceCapacity::fromJson(cap.toJson(), &back) && back.flexibleTables()
+              && back.sameTarget(cap),
+          "a document's target keeps them");
+    CHECK(!ct::DeviceCapacity::builtIn().flexibleTables(), "a 1.x target has neither");
+    // A report from before them (store v24: sixteen tables, and an extension of
+    // 300 bytes, without ceiling_more): read whole, without lookup tables.
+    const int ext = int(sizeof(ct::CapacityReportHeader))
+                    + int(v2_num_tables) * int(sizeof(ct::CapacityEntry));
+    const int oldExt = ext - 2 * int(sizeof(ct::CapacityEntry));
+    QByteArray old = bytes.left(oldExt);
+    old.append(bytes.mid(ext, 300));
+    old[1] = char(v2_num_tables - 2);
+    qToLittleEndian<quint16>(quint16(24), old.data() + 2);
+    old[oldExt] = char(300 & 0xFF);
+    old[oldExt + 1] = char(300 >> 8);
+    ct::DeviceCapacity before;
+    CHECK(ct::parseCapacityReport(old, &before) && !before.flexibleTables()
+              && before.holdsTxQueues() && before.plan.txQueueFloor == cap.plan.txQueueFloor,
+          "a 2.0.11 report, sixteen tables and 300 bytes, is read whole, without them");
+
+    // The layout arithmetic, the Manager's against the unit's: 1, 2 and 3 axes
+    // and a Z axis without a Y, every count on and past the edges, every type
+    // and no type, decimal places on and past the most.
+    long long shapes = 0, differ = 0, refused = 0;
+    const int counts[] = {0, 1, 3, 64, 65};
+    const int axisTypes[] = {0, 2, 4, 6, 7};
+    const quint8 shapeFlags[] = {0, ct::TABLEFLAG_Y_AXIS,
+                                 quint8(ct::TABLEFLAG_Y_AXIS | ct::TABLEFLAG_Z_AXIS),
+                                 ct::TABLEFLAG_Z_AXIS};
+    for (const quint8 shape : shapeFlags)
+        for (const int nx : counts)
+            for (const int ny : counts)
+                for (const int nz : counts)
+                    for (const int xt : axisTypes)
+                        for (const int yt : axisTypes)
+                            for (const int zt : axisTypes)
+                                for (int vt = 0; vt <= 7; ++vt)
+                                    for (int k = 0; k < 16; ++k) {
+                                        ct::TableDef d{};
+                                        d.flags = quint8(ct::TABLEFLAG_ACTIVE | shape);
+                                        d.x_count = quint8(nx);
+                                        d.y_count = quint8(ny);
+                                        d.z_count = quint8(nz);
+                                        d.x_type = quint8(xt);
+                                        d.y_type = quint8(yt);
+                                        d.z_type = quint8(zt);
+                                        d.value_type = quint8(vt);
+                                        d.x_dps = quint8((k & 1) ? 10 : 9);
+                                        d.y_dps = quint8((k & 2) ? 10 : 3);
+                                        d.z_dps = quint8((k & 4) ? 10 : 0);
+                                        d.value_dps = quint8((k & 8) ? 10 : 2);
+                                        uint32_t mx = 0, my = 0, mz = 0, mv = 0;
+                                        unsigned ux = 1, uy = 1, uz = 1, uv = 1;
+                                        const uint32_t mine = ct::tableLayout(d, &mx, &my, &mz, &mv);
+                                        const unsigned unit = v2_table_layout(&d, &ux, &uy, &uz, &uv);
+                                        ++shapes;
+                                        refused += unit == 0;
+                                        if (mine != unit || mx != ux || my != uy || mz != uz
+                                            || mv != uv) {
+                                            if (differ++ < 5)
+                                                std::printf("    flags 0x%02X %dx%dx%d types %d/%d/%d/%d: "
+                                                            "Manager %u (%u %u %u %u), unit %u (%u %u "
+                                                            "%u %u)\n",
+                                                            d.flags, nx, ny, nz, xt, yt, zt, vt,
+                                                            unsigned(mine), unsigned(mx), unsigned(my),
+                                                            unsigned(mz), unsigned(mv), unit, ux, uy,
+                                                            uz, uv);
+                                        }
+                                    }
+    std::printf("    %lld shapes, %lld of them refused by the unit\n", shapes, refused);
+    CHECK(differ == 0 && refused > 0 && refused < shapes,
+          "the Manager lays out every table as the unit reads it, and refuses what it refuses");
+}
+
+// The maths ops a unit runs (2.0.12): the average's value and the report's count
+// where the unit has them, the unit's own report read as running it, one from
+// before it (ending at ceiling_more) as running 0 .. WRAP, and a document's
+// target keeping what it said.
+void testMathOps()
+{
+    CHECK(ct::MATH_OP_COUNT == int(v2_math_ops[0]) && ct::MATH_OP_EMA == int(v2_math_ops[1])
+              && ct::MATH_OP_WRAP == int(v2_math_ops[2]),
+          "the average is the unit's op 31, of 37");
+    CHECK(offsetof(ct::CapacityExtension, math_op_count) == v2_capacity_math_at
+              && sizeof(ct::CapacityExtension) == v2_capacity_ext_size,
+          "the count where the report has it");
+    const QByteArray bytes(reinterpret_cast<const char *>(v2_capacity_report),
+                           int(v2_capacity_report_size));
+    ct::DeviceCapacity cap;
+    CHECK(ct::parseCapacityReport(bytes, &cap) && cap.mathOps == ct::MATH_OP_COUNT
+              && cap.movingAverages(),
+          "the unit's report: every op, the average among them");
+    const int ext = int(sizeof(ct::CapacityReportHeader))
+                    + int(v2_num_tables) * int(sizeof(ct::CapacityEntry));
+    QByteArray before = bytes.left(ext + 304);
+    qToLittleEndian<quint16>(quint16(304), before.data() + ext);
+    ct::DeviceCapacity older;
+    CHECK(ct::parseCapacityReport(before, &older)
+              && older.mathOps == ct::MATH_OP_COUNT_BEFORE_EMA && !older.movingAverages()
+              && older.flexibleTables(),
+          "a report of 304 bytes, from before it, runs 0 .. WRAP");
+    ct::DeviceCapacity back, olderBack;
+    CHECK(ct::DeviceCapacity::fromJson(cap.toJson(), &back) && back.movingAverages()
+              && back.sameTarget(cap) && !older.sameTarget(cap),
+          "a document's target keeps it, and it tells two targets apart");
+    CHECK(ct::DeviceCapacity::fromJson(older.toJson(), &olderBack) && !olderBack.movingAverages()
+              && !older.toJson().contains(QStringLiteral("maths")),
+          "a target without it says nothing of it");
+    CHECK(!ct::DeviceCapacity::builtIn().movingAverages(), "nor does a CAN Triple run it");
+}
+
+// The gateway's functions (firmware 2.1.0, store v26): what the Manager mirrors
+// of them, against the 2.0 line's own headers — the message options' commands,
+// table and record field by field; the checksum rule's spellings, its packing
+// and where its six bytes sit in the unit's record; the bus setup's idle time;
+// the vehicle sleep device channels; the report's flags and two new fields,
+// read from the unit's own report and from one cut short before them; the two
+// new measures; and the maths ops with a memory.
+void testGateway()
+{
+    std::printf("the gateway's functions (firmware 2.1.0, store v26)\n");
+    CHECK(ct::CMD_WRITE_MSG_OPTIONS == v2_msgopt_cmds[0]
+              && ct::CMD_READ_MSG_OPTIONS == v2_msgopt_cmds[1],
+          "the message options' commands");
+    CHECK(unsigned(ct::DeviceTable::MsgOptions) == v2_msgopt_table[0]
+              && ct::DEVICE_TABLE_COUNT == int(v2_msgopt_table[2]) && v2_msgopt_table[2] == 20u,
+          "their table, the nineteenth (the PID controllers' the twentieth and last)");
+    CHECK(ct::MSGOPT_ACTIVE == v2_msgopt_flags[0] && ct::MSGOPT_COUNTER == v2_msgopt_flags[1]
+              && ct::MSGOPT_COUNTER_MOTOROLA == v2_msgopt_flags[2]
+              && ct::MSGOPT_ID_MASK == v2_msgopt_flags[3]
+              && ct::MSGOPT_KEEP_LENGTH == v2_msgopt_flags[4]
+              && unsigned(ct::MSGOPT_COUNTER_BITS_MAX) == v2_msgopt_flags[5],
+          "MSGOPT_* and a counter of up to 16 bits");
+    CHECK(ct::TXMODE_NONE == v2_txmodes[0] && ct::TXMODE_ON_CHANGE == v2_txmodes[1]
+              && ct::TXMODE_ON_EVENT == v2_txmodes[2] && ct::TXMODE_ON_RECEIPT == v2_txmodes[3],
+          "TXMODE_*");
+    {
+        const unsigned at[14] = {
+            unsigned(offsetof(ct::MessageOptionConfig, msg_idx)),
+            unsigned(offsetof(ct::MessageOptionConfig, flags)),
+            unsigned(offsetof(ct::MessageOptionConfig, tx_mode)),
+            unsigned(offsetof(ct::MessageOptionConfig, source)),
+            unsigned(offsetof(ct::MessageOptionConfig, gap_ms)),
+            unsigned(offsetof(ct::MessageOptionConfig, repeats)),
+            unsigned(offsetof(ct::MessageOptionConfig, counter_bits)),
+            unsigned(offsetof(ct::MessageOptionConfig, counter_start)),
+            unsigned(offsetof(ct::MessageOptionConfig, counter_min)),
+            unsigned(offsetof(ct::MessageOptionConfig, counter_max)),
+            unsigned(offsetof(ct::MessageOptionConfig, counter_step)),
+            unsigned(offsetof(ct::MessageOptionConfig, reserved)),
+            unsigned(offsetof(ct::MessageOptionConfig, dest_signal_idx)),
+            unsigned(offsetof(ct::MessageOptionConfig, id_mask)),
+        };
+        bool same = sizeof(ct::MessageOptionConfig) == v2_msgopt_size && v2_msgopt_size == 24u;
+        for (int i = 0; i < 14; ++i)
+            same = same && at[i] == v2_msgopt_offsets[i];
+        CHECK(same, "MessageOptionConfig: 24 bytes, field by field");
+    }
+
+    CHECK(ct::CHKALGO_CRC == v2_chk[0] && ct::CHKALGO_SUM == v2_chk[1]
+              && ct::CHKALGO_XOR == v2_chk[2] && ct::CHKFLAG_NEGATE == v2_chk[3]
+              && ct::CHKFLAG_MOTOROLA == v2_chk[4] && ct::CHKFLAG_NIBBLES == v2_chk[5]
+              && ct::CHKFLAG_DATAID == v2_chk[6],
+          "CHKALGO_* and CHKFLAG_*");
+    CHECK(ct::CRC8_ELEM_LENGTH == v2_chk_elems[0] && ct::CRC8_ELEM_DATAID == v2_chk_elems[1]
+              && ct::CRC8_DATAID_HIGH == v2_chk_elems[2]
+              && unsigned(ct::CRC8_DATAID_COUNT) == v2_chk_elems[3],
+          "the frame's length and the Data ID as elements, sixteen Data IDs");
+    {
+        bool packs = true;
+        for (unsigned algo : {0u, 1u, 2u})
+            for (unsigned bits = 1; bits <= 16; ++bits)
+                packs = packs
+                        && ct::chkAlgoWidth(quint8(algo), quint8(bits)) == v2_chk_algo_width(algo, bits)
+                        && ct::chkAlgo(ct::chkAlgoWidth(quint8(algo), quint8(bits))) == algo;
+        for (unsigned aw = 0; aw < 256; ++aw)
+            packs = packs && ct::chkWidth(quint8(aw)) == v2_chk_width(aw);
+        CHECK(packs, "an algorithm and its width packed and read as the unit does (0: 8 bits)");
+    }
+    {
+        // The unit's record is three runs of the Manager's: its first 18 bytes,
+        // the eight element values from 25, then the rule's six from 40.
+        const unsigned base = unsigned(ct::V2_CRC8_BYTES + ct::V2_CRC8_VALUES_BYTES);
+        const unsigned at[5] = {
+            unsigned(offsetof(ct::Crc8Config, algo_width)),
+            unsigned(offsetof(ct::Crc8Config, poly_hi)),
+            unsigned(offsetof(ct::Crc8Config, init_hi)),
+            unsigned(offsetof(ct::Crc8Config, xor_hi)),
+            unsigned(offsetof(ct::Crc8Config, start_bit)),
+        };
+        bool same = true;
+        for (int i = 0; i < 5; ++i)
+            same = same && at[i] - unsigned(ct::V2_CRC8_RULE_AT) + base == v2_crc8_rule_offsets[i];
+        CHECK(same && v2_crc8_rule_offsets[0] == 26u,
+              "the checksum rule's six bytes: 26 on in the unit's record, 40 on in the Manager's");
+    }
+
+    CHECK(sizeof(ct::ControlCanPayload) == v2_control_can[0]
+              && offsetof(ct::ControlCanPayload, idle_ms) == v2_control_can[1]
+              && v2_control_can[1] == unsigned(ct::CONTROL_CAN_V1_BYTES),
+          "the bus setup: 13 bytes, the idle time after the 11 every other unit takes");
+    CHECK(unsigned(ct::DEVCH_ASLEEP) == v2_sleep_devch[0]
+              && unsigned(ct::DEVCH_BUS_IDLE_BASE) == v2_sleep_devch[1]
+              && unsigned(ct::DEVCH_EXT_END) == v2_sleep_devch[2]
+              && unsigned(ct::DEVCH_EXT_COUNT) == v2_sleep_devch[3]
+              && unsigned(ct::DEVCH_SCRIPT_RUNNING) == v2_sleep_devch[4]
+              && sizeof(ct::DeviceChannelsExtConfig) == 2u * v2_sleep_devch[3],
+          "Device Asleep, the three idle times and Device Script Running, the extended list's "
+          "last five");
+
+    CHECK(ct::CAPACITY_CAN_TX_MODES == v2_gateway_can[0]
+              && ct::CAPACITY_CAN_ALIVE_COUNTERS == v2_gateway_can[1]
+              && ct::CAPACITY_CAN_RX_ID_MASK == v2_gateway_can[2]
+              && ct::CAPACITY_CAN_BUS_SLEEP == v2_gateway_can[3]
+              && ct::CAPACITY_CAN_FD_CLASSIC_DROP == v2_gateway_can[4]
+              && ct::CAPACITY_CRC8_ALGORITHMS == v2_crc8_algorithms
+              && ct::CAPACITY_DEVICE_EVENT_LOG == v2_device_event_log,
+          "the report's flags");
+    CHECK(offsetof(ct::CapacityExtension, ceiling_options) == v2_capacity_gateway_at[0]
+              && offsetof(ct::CapacityExtension, device_features) == v2_capacity_gateway_at[1]
+              && sizeof(ct::CapacityExtension) == v2_capacity_ext_size,
+          "the options' ceiling and the device's features where the report has them");
+    CHECK(ct::ARENA_MEASURE_MSG_OPTION == v2_gateway_measures[0]
+              && ct::ARENA_MEASURE_MATH == v2_gateway_measures[1]
+              && ct::ARENA_MEASURE_COUNT == v2_gateway_measures[2],
+          "the two new measures");
+    CHECK(ct::MATH_OP_RATE == int(v2_memory_ops[0]) && ct::MATH_OP_SLEW == int(v2_memory_ops[1])
+              && ct::MATH_OP_HOLD == int(v2_memory_ops[2])
+              && ct::MATH_OP_MAXHOLD == int(v2_memory_ops[3])
+              && ct::MATH_OP_MINHOLD == int(v2_memory_ops[4])
+              && ct::MATH_OP_COUNT_BEFORE_MEMORY == ct::MATH_OP_EMA + 1
+              && ct::mathOpHasMemory(ct::MATH_OP_EMA) && ct::mathOpHasMemory(ct::MATH_OP_MINHOLD)
+              && !ct::mathOpHasMemory(ct::MATH_OP_WRAP),
+          "RATE, SLEW, HOLD, MAXHOLD and MINHOLD, after EMA");
+    CHECK(ct::UDSFLAG_RESPONDER == v2_diag[0] && ct::MSGRX_DIAG_REQUEST == v2_diag[1]
+              && ct::MSGTX_DIAG_RESPONSE == v2_diag[2]
+              && ct::CAPACITY_CAN_DIAG_RESPONDER == v2_diag[3]
+              && offsetof(ct::UdsConfig, functional_msg) == v2_diag_functional_at
+              && v2_diag_functional_at == v2_diag_pending_at && sizeof(ct::UdsConfig) == 82u,
+          "the diagnostic responder: its record's flag, its functional address where P2* is, "
+          "the two message flags and the report's");
+    CHECK(ct::CAPACITY_CAN_UDS_REQUEST_CHANNELS == v2_uds_request_channels,
+          "a UDS request's channels over its bytes: the report's flag");
+    // The event log (2.1.0).
+    CHECK(ct::CMD_READ_EVENT_LOG == v2_evlog_cmds[0] && ct::CMD_CLEAR_EVENT_LOG == v2_evlog_cmds[1]
+              && unsigned(ct::EVLOG_READ_MAX) == v2_evlog_cmds[2],
+          "the event log's commands and its page");
+    {
+        const unsigned kinds[13] = {
+            ct::EVLOG_START,          ct::EVLOG_CLEARED,      ct::EVLOG_FIRMWARE,
+            ct::EVLOG_CONFIG_SAVED,   ct::EVLOG_CONFIG_REFUSED, ct::EVLOG_BUS_OFF,
+            ct::EVLOG_ERROR_PASSIVE,  ct::EVLOG_SUPPLY_LOW,   ct::EVLOG_SUPPLY_RESTORED,
+            ct::EVLOG_SCRIPT_FAULT,   ct::EVLOG_ASLEEP,       ct::EVLOG_AWAKE,
+            ct::EVLOG_KIND_COUNT,
+        };
+        bool same = true;
+        for (int i = 0; i < 13; ++i)
+            same = same && kinds[i] == v2_evlog_kinds[i];
+        for (unsigned major : {1u, 2u, 15u})
+            for (unsigned minor : {0u, 1u, 12u, 63u})
+                for (unsigned patch : {0u, 9u, 63u})
+                    same = same && ct::evlogVersion(int(major), int(minor), int(patch))
+                                       == v2_evlog_version(major, minor, patch);
+        CHECK(same, "the event log's kinds and its version's packing");
+        const unsigned header[6] = {
+            unsigned(sizeof(ct::EventLogHeader)),
+            unsigned(offsetof(ct::EventLogHeader, held)),
+            unsigned(offsetof(ct::EventLogHeader, capacity)),
+            unsigned(offsetof(ct::EventLogHeader, first)),
+            unsigned(offsetof(ct::EventLogHeader, boot)),
+            unsigned(offsetof(ct::EventLogHeader, time_s)),
+        };
+        const unsigned record[8] = {
+            unsigned(sizeof(ct::EventRecord)),
+            unsigned(offsetof(ct::EventRecord, seq)),
+            unsigned(offsetof(ct::EventRecord, time_s)),
+            unsigned(offsetof(ct::EventRecord, boot)),
+            unsigned(offsetof(ct::EventRecord, kind)),
+            unsigned(offsetof(ct::EventRecord, bus)),
+            unsigned(offsetof(ct::EventRecord, detail)),
+            unsigned(offsetof(ct::EventRecord, check)),
+        };
+        bool layout = true;
+        for (int i = 0; i < 6; ++i)
+            layout = layout && header[i] == v2_evlog_header[i];
+        for (int i = 0; i < 8; ++i)
+            layout = layout && record[i] == v2_evlog_record[i];
+        CHECK(layout, "the event log's header and records, field by field");
+    }
+
+    const QByteArray bytes(reinterpret_cast<const char *>(v2_capacity_report),
+                           int(v2_capacity_report_size));
+    ct::DeviceCapacity cap;
+    CHECK(ct::parseCapacityReport(bytes, &cap) && cap.storeVersion == int(v2_store_version)
+              && v2_store_version == 26u && ct::EXPECTED_STORE_VERSION_2 == 26,
+          "the unit's report, at store v26");
+    CHECK(cap.messageOptions() && cap.txModes() && cap.aliveCounters() && cap.rxIdMask()
+              && cap.busSleep() && cap.fdClassicDrop() && cap.crc8Algorithms() && cap.memoryMaths()
+              && cap.diagResponder() && cap.udsRequestChannels()
+              && cap.itemSizeOf(ct::DeviceTable::MsgOptions) == int(v2_msgopt_size)
+              && cap.limitOf(ct::DeviceTable::MsgOptions) > 0,
+          "reads as every gateway function, and the options' table");
+    // One cut short before the options' ceiling: a report from before them,
+    // whatever its flags say, has no table to put them in.
+    const int ext = int(sizeof(ct::CapacityReportHeader))
+                    + int(v2_num_tables) * int(sizeof(ct::CapacityEntry));
+    QByteArray before = bytes.left(ext + int(v2_capacity_gateway_at[0]));
+    qToLittleEndian<quint16>(quint16(v2_capacity_gateway_at[0]), before.data() + ext);
+    ct::DeviceCapacity older;
+    CHECK(ct::parseCapacityReport(before, &older) && !older.messageOptions() && !older.txModes()
+              && !older.aliveCounters() && !older.rxIdMask() && older.deviceFeatures == 0,
+          "a report without the options' ceiling has no options, nor anything they carry");
+    ct::DeviceCapacity back;
+    CHECK(ct::DeviceCapacity::fromJson(cap.toJson(), &back) && back.sameTarget(cap)
+              && back.txModes() && back.busSleep() && back.deviceFeatures == cap.deviceFeatures,
+          "a document's target keeps them");
+}
+
+// PID controllers and table() in a script (firmware 2.1.0, store v26): what the
+// Manager mirrors of them, against the 2.0 line's own headers — the commands,
+// the table, the flags, the record field by field, and where the report keeps
+// their ceiling and the measure their state takes the working memory by; the
+// unit's own report read as running them, and one cut short before the ceiling
+// as not; and TABLE's opcode, version and imm, the host VM's against the unit's.
+void testPidAndScriptTables()
+{
+    std::printf("PID controllers and table() in a script (firmware 2.1.0, store v26)\n");
+    CHECK(ct::CMD_WRITE_PID_CFG == v2_pid_cmds[0] && ct::CMD_READ_PID_CFG == v2_pid_cmds[1],
+          "the PID controllers' commands");
+    CHECK(unsigned(ct::DeviceTable::Pid) == v2_pid_table[0]
+              && ct::DEVICE_TABLE_COUNT == int(v2_pid_table[2])
+              && v2_pid_table[0] + 1u == v2_pid_table[2],
+          "their table, the twentieth and last");
+    CHECK(ct::PIDFLAG_ACTIVE == v2_pid_flags[0] && ct::PIDFLAG_D_ON_ERROR == v2_pid_flags[1],
+          "PIDFLAG_*");
+    {
+        const unsigned at[21] = {
+            unsigned(offsetof(ct::PidConfig, measure_idx)),
+            unsigned(offsetof(ct::PidConfig, dest_signal_idx)),
+            unsigned(offsetof(ct::PidConfig, setpoint_idx)),
+            unsigned(offsetof(ct::PidConfig, kp_idx)),
+            unsigned(offsetof(ct::PidConfig, ki_idx)),
+            unsigned(offsetof(ct::PidConfig, kd_idx)),
+            unsigned(offsetof(ct::PidConfig, ff_idx)),
+            unsigned(offsetof(ct::PidConfig, enable_idx)),
+            unsigned(offsetof(ct::PidConfig, track_idx)),
+            unsigned(offsetof(ct::PidConfig, reset_idx)),
+            unsigned(offsetof(ct::PidConfig, setpoint)),
+            unsigned(offsetof(ct::PidConfig, kp)),
+            unsigned(offsetof(ct::PidConfig, ki)),
+            unsigned(offsetof(ct::PidConfig, kd)),
+            unsigned(offsetof(ct::PidConfig, out_min)),
+            unsigned(offsetof(ct::PidConfig, out_max)),
+            unsigned(offsetof(ct::PidConfig, i_min)),
+            unsigned(offsetof(ct::PidConfig, i_max)),
+            unsigned(offsetof(ct::PidConfig, d_filter_s)),
+            unsigned(offsetof(ct::PidConfig, deadband)),
+            unsigned(offsetof(ct::PidConfig, flags)),
+        };
+        bool same = sizeof(ct::PidConfig) == v2_pid_size && v2_pid_size == 64u;
+        for (int i = 0; i < 21; ++i)
+            same = same && at[i] == v2_pid_offsets[i];
+        CHECK(same, "PidConfig: 64 bytes, field by field");
+    }
+    CHECK(offsetof(ct::CapacityExtension, ceiling_pid) == v2_pid_report[0]
+              && offsetof(ct::CapacityExtension, pid_reserved) == v2_pid_report[1]
+              && offsetof(ct::CapacityExtension, device_features) < v2_pid_report[0]
+              && sizeof(ct::CapacityExtension) == v2_capacity_ext_size && v2_capacity_ext_size == 340u,
+          "their ceiling after the device's features, where the report has it");
+    CHECK(ct::ARENA_MEASURE_PID == v2_pid_report[2] && ct::ARENA_MEASURE_COUNT == v2_pid_report[3],
+          "the measure their state takes the working memory by");
+
+    // The unit's own report: their table at its default size, and its ceiling
+    // as the report states it.
+    const QByteArray bytes(reinterpret_cast<const char *>(v2_capacity_report),
+                           int(v2_capacity_report_size));
+    const int ext = int(sizeof(ct::CapacityReportHeader))
+                    + int(v2_num_tables) * int(sizeof(ct::CapacityEntry));
+    const int pid = int(ct::DeviceTable::Pid);
+    const int ceiling = int(qFromLittleEndian<quint16>(bytes.constData() + ext + v2_pid_report[0]));
+    ct::DeviceCapacity cap;
+    CHECK(ct::parseCapacityReport(bytes, &cap) && cap.pidControllers()
+              && cap.tables.size() == ct::DEVICE_TABLE_COUNT
+              && cap.tables[pid].capacity == int(v2_pid_table[1])
+              && cap.tables[pid].itemSize == int(sizeof(ct::PidConfig))
+              && cap.limitOf(ct::DeviceTable::Pid) == ceiling && ceiling > int(v2_pid_table[1]),
+          "the unit's report: their table at its default size, and the most a plan may declare");
+    // One cut short before the ceiling: a report from before them has no table
+    // to put them in, and keeps everything before it.
+    QByteArray before = bytes.left(ext + int(v2_pid_report[0]));
+    qToLittleEndian<quint16>(quint16(v2_pid_report[0]), before.data() + ext);
+    ct::DeviceCapacity older;
+    CHECK(ct::parseCapacityReport(before, &older) && !older.pidControllers()
+              && older.messageOptions() && older.scriptTables()
+              && older.deviceFeatures == cap.deviceFeatures,
+          "a report without their ceiling has none, and keeps what comes before it");
+    ct::DeviceCapacity back;
+    CHECK(ct::DeviceCapacity::fromJson(cap.toJson(), &back) && back.pidControllers()
+              && back.scriptTables() && back.sameTarget(cap),
+          "a document's target keeps both");
+    CHECK(!ct::DeviceCapacity::builtIn().pidControllers()
+              && !ct::DeviceCapacity::builtIn().scriptTables(),
+          "a CAN Triple runs neither");
+
+    // TABLE: the host VM's opcode, version and imm against the unit's.
+    CHECK(unsigned(SCRIPT_OP_TABLE) == v2_script_table[0] && v2_script_table[0] == 0x4Bu,
+          "TABLE is the unit's 0x4B");
+    CHECK(SCRIPT_VERSION_TABLES == v2_script_table[1]
+              && unsigned(ct::SCRIPT_VERSION_WITH_TABLES) == v2_script_table[1]
+              && v2_script_table[1] == v2_script_version,
+          "the bytecode version that brought it, the one the unit reports");
+    CHECK(SCRIPT_TABLE_IMM(0x1234u, 0x3Fu) == v2_script_table[2]
+              && SCRIPT_TABLE_INDEX(v2_script_table[2]) == 0x1234u
+              && SCRIPT_TABLE_Z(v2_script_table[2]) == 0x3Fu,
+          "its imm: the table's row above the Z input's register");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1052,6 +1610,10 @@ int main(int argc, char **argv)
     testRetainedChannels();
     testUnitsAndValueNames();
     testTxQueues();
+    testLookupTables();
+    testMathOps();
+    testGateway();
+    testPidAndScriptTables();
     if (fails == 0)
         std::printf("test_firmware_v2: all checks passed\n");
     else

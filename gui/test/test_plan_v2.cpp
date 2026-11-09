@@ -36,7 +36,8 @@ unsigned v2o_plan_names(const unsigned short *cap, unsigned valueNames, unsigned
 long v2o_save_need(unsigned short channels, const void *constants, unsigned nk, const void *t2x16,
                    unsigned n2, const void *t8x8, unsigned n8, const void *math, unsigned nm,
                    const void *counters, unsigned nc, const void *conditions, unsigned nd,
-                   const void *messages, unsigned nmsg, unsigned long *slices);
+                   const void *messages, unsigned nmsg, const void *tdefs, unsigned ntd,
+                   const void *tchunks, unsigned ntc, unsigned long *slices);
 long v2o_retained(unsigned short channels, const unsigned char *flagged, const void *counters,
                   unsigned nc, const void *integrators, unsigned ni);
 }
@@ -93,22 +94,27 @@ void testReport()
               && cap.plan.labelAlign == 4096 && cap.labelBytes == 32,
           "229,296 bytes of configuration flash, 768 KB of names on 4,096");
     CHECK(cap.plan.measureCount == ARENA_MEASURE_COUNT && !cap.plan.slices.isEmpty()
-              && cap.plan.stageTables.size() == 6,
-          "the measures this build knows, its slices and six dependency stages");
+              && cap.plan.stageTables.size() == 7,
+          "the measures this build knows, its slices and seven dependency stages");
     CHECK(cap.limitOf(DeviceTable::Messages) == SIG_MSG_MAX
               && cap.limitOf(DeviceTable::Signals) == 65534
               && cap.limitOf(DeviceTable::Conditions) == 4095
               && cap.limitOf(DeviceTable::Tables8x8Row) == 4095 * TABLE_8X8_SITES
-              && cap.limitOf(DeviceTable::Crc8) == 65534,
+              && cap.limitOf(DeviceTable::Crc8) == 65534
+              && cap.limitOf(DeviceTable::TableDefs) == 4095
+              && cap.limitOf(DeviceTable::TableData) == 65535,
           "its limits are the ceilings: 4,094 messages, 65,534 channels, 4,095 rows, 65,534 "
-          "CRC8 records");
+          "CRC8 records, 4,095 lookup tables in 65,535 chunks");
     // The default plan: what every Send that declares none is laid out with.
     QVector<int> def;
     for (const TableCapacity &t : cap.tables)
         def.append(t.capacity);
     const PlanCostResult d = cap.planCost(def);
-    CHECK(d.fits() && d.costed && d.flashBytes == 102848 && d.arenaBytes == 32863,
-          "its default plan: 102,848 bytes of flash and 32,863 of RAM, as the unit says");
+    CHECK(d.fits() && d.costed && d.flashBytes == 113984 && d.arenaBytes == 34819,
+          "its default plan: 113,984 bytes of flash and 34,819 of RAM, as the unit says (the "
+          "PID controllers' 16 records and state among them)");
+    CHECK(cap.limitOf(DeviceTable::Pid) == 4095 && cap.pidControllers(),
+          "and the PID controllers' ceiling, 4,095");
     // Kept in a document's target.
     DeviceCapacity back;
     CHECK(DeviceCapacity::fromJson(cap.toJson(), &back) && back.plan == cap.plan
@@ -252,6 +258,22 @@ void testReferences()
         t.math.resize(int(below(81)));
         t.counters.resize(int(below(61)));
         t.conditions.resize(int(below(81)));
+        // Lookup tables of any shape (store v25), of 1, 2 and 3 axes, and a Z
+        // axis without a Y (which the unit never runs, and still counts): an
+        // axis a table does not have is no reference, whatever its field
+        // holds. Their chunks take room and name no channel.
+        t.tableDefs.resize(int(below(41)));
+        t.tableData.resize(int(below(65)));
+        for (TableDef &d : t.tableDefs) {
+            d = TableDef{};
+            const quint8 shapes[] = {0, TABLEFLAG_Y_AXIS, quint8(TABLEFLAG_Y_AXIS | TABLEFLAG_Z_AXIS),
+                                     TABLEFLAG_Z_AXIS};
+            d.flags = quint8(TABLEFLAG_ACTIVE | shapes[below(4)]);
+            d.x_signal_idx = channel(channels);
+            d.y_signal_idx = channel(channels);
+            d.z_signal_idx = channel(channels);
+            d.dest_signal_idx = channel(channels);
+        }
         for (ConstantConfig &k : t.constants) {
             k = ConstantConfig{};
             k.dest_signal_idx = channel(channels);
@@ -314,7 +336,8 @@ void testReferences()
             t.tables8x8Def.constData(), unsigned(t.tables8x8Def.size()), t.math.constData(),
             unsigned(t.math.size()), t.counters.constData(), unsigned(t.counters.size()),
             t.conditions.constData(), unsigned(t.conditions.size()), t.messages.constData(),
-            unsigned(t.messages.size()), &slices);
+            unsigned(t.messages.size()), t.tableDefs.constData(), unsigned(t.tableDefs.size()),
+            t.tableData.constData(), unsigned(t.tableData.size()), &slices);
         const qint64 references = planReferences(t);
         // The transmit messages ask nothing of a SAVE: the queues' floors are
         // all it needs of them.

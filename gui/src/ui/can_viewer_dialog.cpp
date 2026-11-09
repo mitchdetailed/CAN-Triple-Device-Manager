@@ -1,6 +1,7 @@
 // Implementation of the CAN Viewer dialog: live raw-frame monitor fed by
 // the device's CMD_MONITOR_STREAM, plus an inject-frame panel.
 #include "can_viewer_dialog.h"
+#include "field_widths.h"
 #include "theme.h"
 #include "window_memory.h"
 
@@ -211,7 +212,7 @@ CanViewerDialog::CanViewerDialog(DeviceLink *link, QWidget *parent)
     m_idFilterEdit->setPlaceholderText(tr("e.g. 7E8, 100-1FF, !3C0 — blank shows every ID"));
     m_idFilterEdit->setClearButtonEnabled(true);
     m_idFilterEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    m_idFilterEdit->setMinimumWidth(300);
+    fitIdFilter();
     m_idFilterEdit->setToolTip(tr("Show only these arbitration IDs. Separate entries with spaces "
                                   "or commas; write IDs in hex, with or without 0x; a range as "
                                   "100-1FF; a leading ! hides an ID or range instead of keeping "
@@ -949,6 +950,24 @@ void CanViewerDialog::changeEvent(QEvent *event)
     // the colour they were given; new ones take the theme's.
     if (event->type() == QEvent::PaletteChange && m_idFilterNote)
         m_idFilterNote->setStyleSheet(colorRule(errorColor(palette())));
+    // A theme may come with another style, which leaves the filter's text a
+    // different share of its width.
+    if (event->type() == QEvent::StyleChange && m_idFilterEdit)
+        fitIdFilter();
+}
+
+void CanViewerDialog::fitIdFilter()
+{
+    // Its hint whole, in whatever style draws it: a fixed 300 px cut it to
+    // "…blank shows…" under the Windows 11 style, which keeps 8 px clear at
+    // each end of a line edit (field_widths.h). Never under 300 px: an entry
+    // of a few ranges wants the room.
+    QLineEdit *edit = m_idFilterEdit;
+    const int height = edit->sizeHint().height();
+    const int width = field_room::widthFor(
+        [edit, height](int w) { return field_room::lineEdit(edit, QSize(w, height)); },
+        field_room::textWidth(edit->font(), edit->placeholderText()));
+    edit->setMinimumWidth(qMax(300, width));
 }
 
 } // namespace ct

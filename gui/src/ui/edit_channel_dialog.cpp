@@ -147,6 +147,8 @@ EditChannelDialog::EditChannelDialog(Configuration *config, const Channel &initi
     m_minSpin->setObjectName(QStringLiteral("rangeMinimum"));
     m_maxSpin->setObjectName(QStringLiteral("rangeMaximum"));
     m_nameEdit->setObjectName(QStringLiteral("channelName"));
+    m_dataTypeCombo->setObjectName(QStringLiteral("dataType"));
+    m_decimalsSpin->setObjectName(QStringLiteral("decimalPlaces"));
     
     detailsForm->addRow(tr("Data Type:"), m_dataTypeCombo);
     detailsForm->addRow(tr("Decimal Places:"), m_decimalsSpin);

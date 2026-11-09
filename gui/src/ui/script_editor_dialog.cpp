@@ -15,10 +15,13 @@
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QListWidget>
 #include <QLocale>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSet>
 #include <QSettings>
 #include <QSpinBox>
 #include <QSplitter>
@@ -214,6 +217,51 @@ void ScriptEditorDialog::buildUi()
     stateLayout->addWidget(m_state);
     rightLayout->addWidget(stateBox, 2);
 
+    // FRAMES: the buffers the script links (buffer()) and what its sends
+    // (send()) queued, shown once a compile finds any. A buffer's frame is fed
+    // in by Add Frame, or before every tick when its row says so — which is
+    // how a message that arrives at 100 Hz is simulated.
+    m_framesBox = new QGroupBox(tr("Frames"), right);
+    auto *framesLayout = new QVBoxLayout(m_framesBox);
+    auto *framesHint = new QLabel(
+        tr("Type the bytes of a frame for each buffer (hex, e.g. 40 05 00), then Add Frame, "
+           "or tick Each tick to feed it before every tick."),
+        m_framesBox);
+    framesHint->setWordWrap(true);
+    framesLayout->addWidget(framesHint);
+    m_frames = new QTableWidget(0, 5, m_framesBox);
+    m_frames->setObjectName(QStringLiteral("framesTable"));
+    m_frames->setHorizontalHeaderLabels(
+        { tr("Buffer"), tr("Frame (hex)"), tr("Each tick"), tr("Held"), tr("Lost") });
+    m_frames->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    m_frames->verticalHeader()->setVisible(false);
+    m_frames->setSelectionBehavior(QAbstractItemView::SelectRows);
+    framesLayout->addWidget(m_frames, 1);
+    auto *addRow = new QHBoxLayout();
+    m_addFrameButton = new QPushButton(tr("&Add Frame"), m_framesBox);
+    m_addFrameButton->setToolTip(
+        tr("Put the selected buffer's frame into it once, as if it had just arrived."));
+    addRow->addWidget(m_addFrameButton);
+    addRow->addStretch(1);
+    framesLayout->addLayout(addRow);
+    framesLayout->addWidget(
+        new QLabel(tr("Sent — the bytes the script set, + the channels the unit packs over them:"),
+                   m_framesBox));
+    // A list, not a text box: the editor is the dialog's one QPlainTextEdit,
+    // which is how anything that drives this dialog finds it.
+    m_sentLog = new QListWidget(m_framesBox);
+    m_sentLog->setObjectName(QStringLiteral("sentLog"));
+    m_sentLog->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_sentLog->setUniformItemSizes(true);
+    m_sentLog->setToolTip(
+        tr("The bytes each send() had set, then the values of the message's own channels at "
+           "that moment. On the unit those channels are packed over the bytes (a channel wins "
+           "where they overlap), with its compound identifier and CRC8, before it goes out."));
+    framesLayout->addWidget(m_sentLog, 1);
+    m_framesBox->setVisible(false);
+    rightLayout->addWidget(m_framesBox, 3);
+    connect(m_addFrameButton, &QPushButton::clicked, this, &ScriptEditorDialog::onAddFrame);
+
     m_costLabel = new QLabel(right);
     m_costLabel->setWordWrap(true);
     rightLayout->addWidget(m_costLabel);
@@ -312,7 +360,10 @@ void ScriptEditorDialog::showListing(const QByteArray &image)
         names.insert(it.value(), it.key());
     }
 
-    const ScriptListing listing = disassembleScriptImage(image, names);
+    QHash<quint16, QString> tableNames;
+    for (const ScriptSymbols::Table &t : m_symbols.tables)
+        tableNames.insert(quint16(t.index), t.name);
+    const ScriptListing listing = disassembleScriptImage(image, names, messageNames(), tableNames);
     m_listingSummary->setText(scriptListingSummary(listing));
     for (const ScriptListingLine &line : listing.lines) {
         auto *item = new QTreeWidgetItem(m_listing);
@@ -499,6 +550,27 @@ void ScriptEditorDialog::onCompile()
     }
     m_stepButton->setEnabled(true);
     m_runButton->setEnabled(true);
+    // A send queues as many frames as its message's compound identifiers on
+    // the unit, and the tick's cap counts frames: the simulator charges the same.
+    // And it packs the message's own channels over the script's bytes, from
+    // their values at the send, which the simulator records for the log.
+    QHash<quint16, int> sendFrames;
+    QHash<quint16, QVector<quint16>> packedSlots;
+    for (const ScriptMessage &m : m_symbols.messages) {
+        if (!m.transmit)
+            continue;
+        sendFrames.insert(quint16(m.index), m.frames);
+        QVector<quint16> from;
+        for (const ScriptMessage::Packed &p : m.packed)
+            from.append(p.slot);
+        packedSlots.insert(quint16(m.index), from);
+    }
+    m_sim.setSendFrames(sendFrames);
+    m_sim.setPackedSlots(packedSlots);
+    // And a table() reads the configuration's lookup tables as the unit holds
+    // them, so the simulated answer is the unit's.
+    m_sim.setTables(m_symbols.tableDefs, m_symbols.tableData);
+    rebuildFramesTable();
     // The listing follows what would be SENT. After a successful compile that is
     // this image, retained or not, so the Disassembly tab stops describing the
     // image the document arrived with the moment it is no longer the answer.
@@ -514,6 +586,13 @@ void ScriptEditorDialog::onCompile()
         msg += tr("\nThe script contains loops, so its cost depends on how many times "
                   "they run — use Run to see the real figure.");
     }
+    if (!m_lastResult.links.isEmpty()) {
+        msg += tr("\nIt links %n message(s); their buffers take %1 bytes of the unit's RAM.",
+                  nullptr, int(m_lastResult.links.size()))
+                   .arg(m_lastResult.framePoolBytes);
+    }
+    for (const QString &w : m_lastResult.warnings)
+        msg += QStringLiteral("\n") + tr("Note: %1").arg(w);
     say(msg);
     m_costLabel->setText(tr("Straight-line cost %1 of %2 budget units.")
                              .arg(m_lastResult.straightLineCost)
@@ -527,6 +606,144 @@ void ScriptEditorDialog::onResetSim()
     for (int i = 0; i < m_state->rowCount(); ++i) {
         m_state->item(i, 1)->setText(QStringLiteral("0"));
     }
+    m_sentLog->clear();
+    showFrames(ScriptSimulator::TickResult{});
+}
+
+// One row per buffer of the compiled script, its frame to feed made up of
+// zeros as long as the message.
+void ScriptEditorDialog::rebuildFramesTable()
+{
+    m_frames->setRowCount(0);
+    m_sentLog->clear();
+    for (int link = 0; link < m_lastResult.links.size(); ++link) {
+        const ScriptCompiler::Result::Link &l = m_lastResult.links[link];
+        if (l.depth == 0)
+            continue; // a message to send: its frames show in the log
+        const int row = m_frames->rowCount();
+        m_frames->insertRow(row);
+        auto *name = new QTableWidgetItem(
+            tr("%1 — %2 (CAN %3, 0x%4)")
+                .arg(l.local, l.message.name)
+                .arg(l.message.bus)
+                .arg(QString::number(l.message.canId, 16).toUpper()));
+        name->setFlags(name->flags() & ~Qt::ItemIsEditable);
+        name->setData(Qt::UserRole, link);
+        name->setToolTip(tr("Holds %n frame(s).", nullptr, l.depth));
+        m_frames->setItem(row, 0, name);
+        QStringList zeros;
+        for (int i = 0; i < l.message.bytes; ++i)
+            zeros << QStringLiteral("00");
+        m_frames->setItem(row, 1, new QTableWidgetItem(zeros.join(QLatin1Char(' '))));
+        auto *each = new QTableWidgetItem();
+        each->setFlags((each->flags() | Qt::ItemIsUserCheckable) & ~Qt::ItemIsEditable);
+        each->setCheckState(Qt::Unchecked);
+        m_frames->setItem(row, 2, each);
+        for (int c = 3; c < 5; ++c) {
+            auto *count = new QTableWidgetItem(QStringLiteral("0"));
+            count->setFlags(count->flags() & ~Qt::ItemIsEditable);
+            count->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            m_frames->setItem(row, c, count);
+        }
+    }
+    m_frames->resizeColumnToContents(0);
+    m_framesBox->setVisible(!m_lastResult.links.isEmpty());
+    m_addFrameButton->setEnabled(m_frames->rowCount() > 0);
+}
+
+bool ScriptEditorDialog::feedFrames(bool eachTickRows)
+{
+    QSet<int> selected;
+    if (!eachTickRows) {
+        for (const QModelIndex &index : m_frames->selectionModel()->selectedRows())
+            selected.insert(index.row());
+        if (selected.isEmpty() && m_frames->rowCount() > 0)
+            selected.insert(0); // nothing chosen: the first buffer
+    }
+    for (int row = 0; row < m_frames->rowCount(); ++row) {
+        if (eachTickRows ? m_frames->item(row, 2)->checkState() != Qt::Checked
+                         : !selected.contains(row))
+            continue;
+        const int link = m_frames->item(row, 0)->data(Qt::UserRole).toInt();
+        // Hex bytes, by space or comma, 0x allowed: "40 05 00", "0x40,0x05".
+        QByteArray bytes;
+        const QStringList tokens = m_frames->item(row, 1)->text().split(
+            QRegularExpression(QStringLiteral("[\\s,]+")), Qt::SkipEmptyParts);
+        for (QString token : tokens) {
+            if (token.startsWith(QLatin1String("0x"), Qt::CaseInsensitive))
+                token = token.mid(2);
+            bool ok = false;
+            const uint v = token.toUInt(&ok, 16);
+            if (!ok || token.size() > 2 || v > 0xFFu || bytes.size() >= 64) {
+                say(tr("The frame for %1 does not read as up to 64 hex bytes: '%2'.")
+                        .arg(m_lastResult.links.value(link).local, token),
+                    /*isError=*/true);
+                return false;
+            }
+            bytes.append(char(v));
+        }
+        const ScriptMessage &m = m_lastResult.links.value(link).message;
+        m_sim.pushFrame(link, m.canId, bytes, m.extended, m.fd || bytes.size() > 8);
+    }
+    return true;
+}
+
+void ScriptEditorDialog::onAddFrame()
+{
+    if (!feedFrames(false))
+        return;
+    ScriptSimulator::TickResult held;
+    for (int i = 0; i < m_sim.linkCount(); ++i)
+        held.held.append(m_sim.linkIsReceive(i) ? m_sim.framesHeld(i) : -1);
+    showFrames(held);
+}
+
+void ScriptEditorDialog::showFrames(const ScriptSimulator::TickResult &r)
+{
+    for (int row = 0; row < m_frames->rowCount(); ++row) {
+        const int link = m_frames->item(row, 0)->data(Qt::UserRole).toInt();
+        m_frames->item(row, 3)->setText(QString::number(m_sim.framesHeld(link)));
+        m_frames->item(row, 4)->setText(QString::number(m_sim.framesLost(link)));
+    }
+    logSent(r.sent);
+}
+
+void ScriptEditorDialog::logSent(const QVector<ScriptSimulator::SentFrame> &sent)
+{
+    for (const ScriptSimulator::SentFrame &f : sent) {
+        QStringList hex;
+        for (const char c : f.data)
+            hex << QStringLiteral("%1").arg(quint8(c), 2, 16, QLatin1Char('0')).toUpper();
+        const ScriptMessage m = m_lastResult.links.value(f.link).message;
+        QString line = tr("tick %1  %2 (CAN %3, 0x%4)  %5")
+                           .arg(f.tick)
+                           .arg(m.name.isEmpty() ? tr("message %1").arg(f.message + 1) : m.name)
+                           .arg(m.bus)
+                           .arg(QString::number(m.canId, 16).toUpper())
+                           .arg(hex.join(QLatin1Char(' ')));
+        // The channels the unit packs over those bytes, as they were at the send.
+        QStringList packed;
+        for (int i = 0; i < m.packed.size() && i < f.packed.size(); ++i)
+            packed << tr("%1 = %2").arg(m.packed[i].channel,
+                                        QString::number(double(f.packed[i]), 'g', 7));
+        if (!packed.isEmpty())
+            line += QStringLiteral("  + ") + packed.join(QStringLiteral(", "));
+        m_sentLog->addItem(line);
+    }
+    // The last 500 sends: enough to read a run's pattern, and a list that never
+    // grows without bound however long the run.
+    while (m_sentLog->count() > 500)
+        delete m_sentLog->takeItem(0);
+    if (!sent.isEmpty())
+        m_sentLog->scrollToBottom();
+}
+
+QHash<quint16, QString> ScriptEditorDialog::messageNames() const
+{
+    QHash<quint16, QString> names;
+    for (const ScriptMessage &m : m_symbols.messages)
+        names.insert(quint16(m.index), m.name);
+    return names;
 }
 
 // Read the seed values out of the channel table into the simulator. Locale
@@ -552,8 +769,11 @@ void ScriptEditorDialog::seedSignals()
 void ScriptEditorDialog::onStep()
 {
     seedSignals();
+    if (!feedFrames(true))
+        return;
     const ScriptSimulator::TickResult r = m_sim.step(m_symbols.signalIndex);
     showTick(r);
+    showFrames(r);
     reportResult(r, r.cost, 1);
 }
 
@@ -561,6 +781,8 @@ void ScriptEditorDialog::onRunTicks()
 {
     const int n = m_tickCount->value();
     seedSignals();
+    if (!feedFrames(true))
+        return;
 
     // Only the LAST tick's channel values are shown, so only that tick asks the
     // simulator to collect and sort the (up to a thousand) watched channels.
@@ -569,11 +791,21 @@ void ScriptEditorDialog::onRunTicks()
     // of seconds of per-tick sorting into a fraction of a second.
     static const QHash<QString, quint16> kNoWatch;
     ScriptSimulator::TickResult last;
+    QVector<ScriptSimulator::SentFrame> sent;
     quint32 peak = 0;
     int ran = 0;
     for (int i = 0; i < n; ++i) {
         const bool wantChannels = (i == n - 1);
+        // The first tick's frames went in above, where a bad row could still
+        // stop the run before it began.
+        if (i > 0)
+            feedFrames(true);
         last = m_sim.step(wantChannels ? m_symbols.signalIndex : kNoWatch);
+        // The log keeps the last 500 lines; collecting them here and writing
+        // them once keeps a long run from spending its time laying out text.
+        sent += last.sent;
+        if (sent.size() > 1000)
+            sent.remove(0, sent.size() - 500);
         peak = qMax(peak, last.cost);
         ++ran;
         if (last.fault != SCRIPT_FAULT_NONE) {
@@ -585,6 +817,10 @@ void ScriptEditorDialog::onRunTicks()
         }
     }
     showTick(last);
+    if (sent.size() > 500)
+        sent.remove(0, sent.size() - 500);
+    last.sent = sent;
+    showFrames(last);
     reportResult(last, peak, ran);
 }
 

@@ -7,14 +7,111 @@
 #include <QHash>
 #include <QLocale>
 #include <QSet>
+#include <QtAlgorithms> // qPopulationCount
 
 #include "config_report.h"
 #include "configuration.h"
 #include "device_mapper.h"
 #include "frame_layout.h"
+#include "lookup_table.h"
+#include "obd_answers.h"
 #include "plan_budget.h"
 
 namespace ct {
+
+namespace {
+
+// A DIAGNOSTIC ANSWER's own checks (TxMode::OnRequest, a CAN Triple 2.0 from
+// 2.1.0): the request and the answer's bytes, what an answer cannot have, and
+// the request's addresses against the bus's received messages and its other
+// answers.
+template <typename Add>
+void checkDiagAnswer(const Configuration &config, int busIdx, const CommsSection &s,
+                     const QString &loc, Add &&add)
+{
+    const auto hex = [](quint32 id) { return QString::number(id, 16).toUpper(); };
+    const auto bytesText = [](const QByteArray &b) {
+        return QString::fromLatin1(b.toHex(' ')).toUpper();
+    };
+    const int reqLen = int(s.diagRequest.size());
+    if (reqLen == 0)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("answers a diagnostic request, but the request's bytes are not given"));
+    else if (reqLen > DIAG_REQUEST_MAX)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("answers a request of %1 bytes — a request is 1 to 7 bytes, a single "
+                           "frame")
+                .arg(reqLen));
+    const int fixedMost = UDS_REQUEST_MAX - qBound(1, reqLen, DIAG_REQUEST_MAX);
+    if (s.diagFixed.size() > fixedMost)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("its answer has %1 fixed bytes, more than the %2 a request of %3 "
+                           "bytes leaves room for")
+                .arg(s.diagFixed.size())
+                .arg(fixedMost)
+                .arg(qBound(1, reqLen, DIAG_REQUEST_MAX)));
+    if (s.diagFixed.isEmpty() && s.messageLengthBytes == 0)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("answers with nothing: give it fixed bytes, a length for its "
+                           "channels, or both"));
+    if (s.compound)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("a diagnostic answer cannot be compound"));
+    if (s.counterEnabled)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("a diagnostic answer has no alive counter: it goes only when asked"));
+    if (s.isCrc8())
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("a diagnostic answer carries no checksum: make it a Transmit Message"));
+    if (s.diagPadByte < -1 || s.diagPadByte > 255)
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("the padding byte must be 0x00 to 0xFF"));
+    const quint32 width = s.extended ? 0x1FFFFFFFu : 0x7FFu;
+    if (s.diagRequestAddress > width
+        || (s.diagFunctional && s.diagFunctionalAddress > width))
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("a request address is not a %1-bit identifier")
+                .arg(s.extended ? 29 : 11));
+    if (s.diagFunctional && s.diagFunctionalAddress == s.diagRequestAddress)
+        add(ValidationIssue::Warning, loc,
+            QStringLiteral("its functional address is its physical one, 0x%1")
+                .arg(hex(s.diagRequestAddress)));
+    if (s.baseAddress == s.diagRequestAddress
+        || (s.diagFunctional && s.baseAddress == s.diagFunctionalAddress))
+        add(ValidationIssue::Error, loc,
+            QStringLiteral("answers on 0x%1, the identifier its request arrives on")
+                .arg(hex(s.baseAddress)));
+    // The request's addresses are the responder's on this bus: a received
+    // message with the identifier would take their frames, or lose its own.
+    for (const CommsSection &c : config.bus[busIdx].sections) {
+        if (&c == &s || c.extended != s.extended)
+            continue;
+        const bool rx = c.isReceive() || c.isUds();
+        const quint32 rid = c.isUds() ? c.udsResponseAddress : c.baseAddress;
+        if (rx && (rid == s.diagRequestAddress || (s.diagFunctional && rid == s.diagFunctionalAddress)))
+            add(ValidationIssue::Error, loc,
+                QStringLiteral("its request address 0x%1 is also what CAN %2 '%3' receives: only "
+                               "one of them would get the frames")
+                    .arg(hex(rid))
+                    .arg(busIdx + 1)
+                    .arg(c.name));
+        if (c.isDiagAnswer() && !s.diagRequest.isEmpty() && c.diagRequest == s.diagRequest
+            && c.diagRequestAddress == s.diagRequestAddress)
+            add(ValidationIssue::Warning, loc,
+                QStringLiteral("answers %1 on 0x%2, as '%3' does: both answer it")
+                    .arg(bytesText(s.diagRequest), hex(s.diagRequestAddress), c.name));
+    }
+    const int total = int(s.diagFixed.size()) + s.messageLengthBytes;
+    if (total > 7)
+        add(ValidationIssue::Info, loc,
+            QStringLiteral("answers in %1 bytes, more than a frame holds: a first frame, then "
+                           "the rest when the tester asks for it — one such answer at a time on "
+                           "CAN %2")
+                .arg(total)
+                .arg(busIdx + 1));
+}
+
+} // namespace
 
 QList<ValidationIssue> validateConfiguration(const Configuration &config)
 {
@@ -74,6 +171,18 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                                "one as the target, or connect one); other units run FD data "
                                "phases to 2 Mbit/s")
                     .arg(busRateLabel(bus.dataRateKbps)));
+        // Vehicle sleep (a CAN Triple 2.0 from 2.1.0): the bus watched.
+        if (bus.sleepIdleMs > 0) {
+            if (!config.capacity().busSleep())
+                add(ValidationIssue::Error, QStringLiteral("CAN %1").arg(busIdx + 1),
+                    QStringLiteral("watched for vehicle sleep, which this configuration's target "
+                                   "does not do (it needs a CAN Triple 2.0 on firmware 2.1.0 or "
+                                   "later: File > Target Firmware…)"));
+            else if (!bus.enabled)
+                add(ValidationIssue::Warning, QStringLiteral("CAN %1").arg(busIdx + 1),
+                    QStringLiteral("watched for vehicle sleep, but its mode is Off — a bus that "
+                                   "is off watches nothing"));
+        }
         // Almost every message-level finding names something a protected
         // message exists to withhold — its CAN ID, its frame length, a row's
         // start bit and width. Rather than sanitising each one (where the next
@@ -113,6 +222,20 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                     add(ValidationIssue::Warning, loc,
                         QStringLiteral("bitmask 0 with Invert Result matches no frame — nothing "
                                        "is forwarded"));
+                // From a CAN FD bus to a classic one, a long frame cannot go whole.
+                if (bus.isFd())
+                    for (int t = 0; t < 3; ++t)
+                        if ((s.routeBusMask & (1 << t)) && t != busIdx && config.bus[t].enabled
+                            && !config.bus[t].isFd())
+                            add(ValidationIssue::Info, loc,
+                                QStringLiteral("relays from a CAN FD bus to CAN %1, which runs "
+                                               "classic: a frame of more than 8 bytes %2")
+                                    .arg(t + 1)
+                                    .arg(config.capacity().fdClassicDrop()
+                                             ? QStringLiteral("is dropped there, and counted in "
+                                                              "Device CAN%1 Tx Dropped")
+                                                   .arg(t + 1)
+                                             : QStringLiteral("goes as its first 8 bytes")));
                 return; // skip all message/channel checks below
             }
 
@@ -148,6 +271,34 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                 if (!s.cyclic && s.transmitCondition.isEmpty())
                     add(ValidationIssue::Error, loc,
                         QStringLiteral("Triggered request with no User Condition selected"));
+                // Its channels over the request's bytes (2.1.0): a target that
+                // packs them, and each inside the request.
+                if (!s.udsRequestRows.isEmpty() && !config.capacity().udsRequestChannels())
+                    add(ValidationIssue::Error, loc,
+                        QStringLiteral("carries channels in its request, which this "
+                                       "configuration's target does not do (it needs a CAN "
+                                       "Triple 2.0 on firmware 2.1.0 or later: File > Target "
+                                       "Firmware…)"));
+                for (const CommsChannelRow &row : s.udsRequestRows) {
+                    ExtractionFields fields;
+                    QString reason;
+                    if (!computeExtraction(row, s.alignment, int(s.udsRequest.size()), &fields,
+                                           &reason))
+                        add(ValidationIssue::Error, loc + QStringLiteral(" · ") + row.channelName,
+                            QStringLiteral("in the request: %1").arg(reason));
+                }
+                for (int i = 0; i < s.udsRequestRows.size(); ++i)
+                    for (int j = i + 1; j < s.udsRequestRows.size(); ++j) {
+                        const CommsChannelRow &a = s.udsRequestRows[i];
+                        const CommsChannelRow &b = s.udsRequestRows[j];
+                        bool overlap = false;
+                        for (const int bit : rowBitPositions(a, s.alignment))
+                            overlap = overlap || rowBitPositions(b, s.alignment).contains(bit);
+                        if (overlap)
+                            add(ValidationIssue::Error, loc,
+                                QStringLiteral("the request's channels %1 and %2 overlap")
+                                    .arg(a.channelName, b.channelName));
+                    }
                 // One ECU answers every request on one identifier, so UDS requests
                 // may share a response ID among themselves (the unit's transport
                 // tells the responses apart by the request in flight); a receive
@@ -196,12 +347,40 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                                        "only the first message would match")
                             .arg(QString::number(s.baseAddress, 16).toUpper(), owner->name));
                 }
+                // A received identifier's mask (2.1.0).
+                if (s.rxMasked) {
+                    const quint32 width = s.extended ? 0x1FFFFFFFu : 0x7FFu;
+                    const quint32 freeBits = ~s.rxIdMask & width;
+                    if (!config.capacity().rxIdMask())
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("receives a range of identifiers under a mask, which this "
+                                           "configuration's target does not do (it needs a CAN "
+                                           "Triple 2.0 on firmware 2.1.0 or later: File > Target "
+                                           "Firmware…)"));
+                    if ((s.rxIdMask & width) == 0)
+                        add(ValidationIssue::Warning, loc,
+                            QStringLiteral("identifier mask 0 takes every %1 frame on this bus that "
+                                           "no other receive message has")
+                                .arg(s.extended ? QStringLiteral("extended") : QStringLiteral("standard")));
+                    if (!s.rxIdChannel.isEmpty() && qPopulationCount(freeBits) > 24)
+                        add(ValidationIssue::Warning, loc,
+                            QStringLiteral("%1 identifier bits are free under the mask — past 24 the "
+                                           "channel '%2' cannot hold them exactly")
+                                .arg(qPopulationCount(freeBits))
+                                .arg(s.rxIdChannel));
+                    if ((s.baseAddress & freeBits) != 0)
+                        add(ValidationIssue::Info, loc,
+                            QStringLiteral("the identifier's bits outside the mask are not compared: "
+                                           "0x%1 matches as 0x%2")
+                                .arg(QString::number(s.baseAddress, 16).toUpper(),
+                                     QString::number(s.baseAddress & s.rxIdMask & width, 16).toUpper()));
+                }
             }
 
             static const QList<int> kFdLengths = {0, 1, 2, 3, 4, 5, 6, 7, 8,
                                                   12, 16, 20, 24, 32, 48, 64};
             if (s.fd) {
-                if (!s.isUds() && !kFdLengths.contains(s.messageLengthBytes))
+                if (!s.isUds() && !s.isDiagAnswer() && !kFdLengths.contains(s.messageLengthBytes))
                     add(ValidationIssue::Error, loc,
                         QStringLiteral("message length must be 0–8, 12, 16, 20, 24, 32, 48 or "
                                        "64 bytes (CAN FD)"));
@@ -229,7 +408,8 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                         QStringLiteral("BRS is off, but the target firmware switches the bit "
                                        "rate on every CAN FD frame (a CAN Triple 2.0 with "
                                        "firmware 2.0.3 or later can send one without it)"));
-            } else if (!s.isUds() && (s.messageLengthBytes < 0 || s.messageLengthBytes > 8)) {
+            } else if (!s.isUds() && !s.isDiagAnswer()
+                       && (s.messageLengthBytes < 0 || s.messageLengthBytes > 8)) {
                 add(ValidationIssue::Error, loc,
                     QStringLiteral("message length must be 0–8 bytes (classic CAN — "
                                    "enable CAN FD for longer frames)"));
@@ -247,6 +427,21 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                         add(ValidationIssue::Warning, loc,
                             QStringLiteral("routes to CAN %1 whose mode is Off — routed "
                                            "frames would be dropped").arg(t + 1));
+                // A CAN FD frame routed to a classic bus cannot go whole.
+                if (s.fd && bus.isFd())
+                    for (int t = 0; t < 3; ++t)
+                        if ((s.routeBusMask & (1 << t)) && t != busIdx && config.bus[t].enabled
+                            && !config.bus[t].isFd())
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("routes CAN FD frames to CAN %1, which runs classic: "
+                                               "a frame of more than 8 bytes %2")
+                                    .arg(t + 1)
+                                    .arg(config.capacity().fdClassicDrop()
+                                             ? QStringLiteral("is dropped there, and counted in "
+                                                              "Device CAN%1 Tx Dropped")
+                                                   .arg(t + 1)
+                                             : QStringLiteral("goes as its first 8 bytes, under "
+                                                              "a length no classic node reads")));
             }
 
             // Row checks + overlap detection. Occupancy is a physical-bit
@@ -386,16 +581,32 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                 if (s.transmitRateHz < 1 || s.transmitRateHz > 200)
                     add(ValidationIssue::Error, loc,
                         QStringLiteral("transmit rate must be 1–200 Hz"));
+                // Sent by the device script alone (MSGTX_SCRIPT_ONLY): a target
+                // that does not know the bit would send the message on its
+                // period instead, so it is refused there, and its trigger is
+                // not read.
+                if (s.scriptSent && !config.capacity().scriptFrames())
+                    add(ValidationIssue::Error, loc,
+                        QStringLiteral("sent by the device script, which this configuration's "
+                                       "target does not do (it needs a CAN Triple 2.0 on "
+                                       "firmware 2.0.12 or later: File > Target Firmware…)"));
                 // Triggered transmit. Errors, not warnings, in both directions:
                 // a message set to speak only on a condition and given no usable
                 // condition would otherwise map to one that transmits
                 // continuously, which is the opposite of what was configured and
                 // puts frames on a bus nobody asked for.
-                if (!s.cyclic) {
+                using Mode = CommsSection::TxMode;
+                // On Event reads the condition Triggered does: the same checks.
+                const bool readsCondition =
+                    s.txMode == Mode::OnEvent
+                    || (s.txMode == Mode::Standard && !s.scriptSent && !s.cyclic);
+                if (readsCondition) {
+                    const QString what = s.txMode == Mode::OnEvent ? QStringLiteral("On Event")
+                                                                    : QStringLiteral("Triggered");
                     if (s.transmitCondition.isEmpty()) {
                         add(ValidationIssue::Error, loc,
-                            QStringLiteral("Triggered transmission with no User Condition "
-                                           "selected"));
+                            QStringLiteral("%1 transmission with no User Condition "
+                                           "selected").arg(what));
                     } else {
                         bool found = false;
                         for (const ConditionRow &c : config.conditionRows) {
@@ -412,13 +623,132 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                                                "any active User Condition")
                                     .arg(s.transmitCondition));
                     }
-                } else if (!s.transmitCondition.isEmpty()) {
+                } else if (!s.transmitCondition.isEmpty() && s.txMode == Mode::Standard) {
                     // Harmless — the mapper ignores the field on a Cyclic
                     // message — but worth saying, because it is still on
                     // screen and reads as if it were doing something.
                     add(ValidationIssue::Info, loc,
                         QStringLiteral("transmission is Cyclic, so the transmit condition is "
                                        "not used"));
+                }
+                // THE GATEWAY'S FUNCTIONS (a CAN Triple 2.0 from 2.1.0): how the
+                // message is sent beyond Cyclic and Triggered, and its counter.
+                const QString needs21 = QStringLiteral(
+                    "this configuration's target does not do (it needs a CAN Triple 2.0 on "
+                    "firmware 2.1.0 or later: File > Target Firmware…)");
+                const QString how = s.txMode == Mode::OnChange    ? QStringLiteral("on a change")
+                                    : s.txMode == Mode::OnEvent   ? QStringLiteral("on an event")
+                                    : s.txMode == Mode::OnRequest ? QStringLiteral("on request")
+                                                                  : QStringLiteral("on receipt");
+                if (s.txMode == Mode::OnRequest ? !config.capacity().diagResponder()
+                                                : (s.txMode != Mode::Standard
+                                                   && !config.capacity().txModes()))
+                    add(ValidationIssue::Error, loc,
+                        s.txMode == Mode::OnRequest
+                            ? QStringLiteral("answers a diagnostic request, which %1").arg(needs21)
+                            : QStringLiteral("sent %1, which %2").arg(how, needs21));
+                if (s.txMode != Mode::Standard && s.scriptSent)
+                    add(ValidationIssue::Info, loc,
+                        QStringLiteral("sent %1, so Device Script does not apply").arg(how));
+                if (s.txMode == Mode::OnRequest)
+                    checkDiagAnswer(config, busIdx, s, loc, add);
+                if (s.txMode == Mode::OnReceipt) {
+                    // The received message it forwards: a receive message of
+                    // this configuration, by bus and name.
+                    const CommsSection *source = nullptr;
+                    if (s.txSourceBus >= 1 && s.txSourceBus <= 3)
+                        for (const CommsSection &c : config.bus[s.txSourceBus - 1].sections)
+                            if (c.name.trimmed().compare(s.txSourceMessage.trimmed(),
+                                                         Qt::CaseInsensitive) == 0) {
+                                source = &c;
+                                break;
+                            }
+                    if (s.txSourceMessage.trimmed().isEmpty())
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("sent on receipt with no received message selected"));
+                    else if (!source)
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("sent on receipt of CAN %1 '%2', which is no message of "
+                                           "this configuration")
+                                .arg(s.txSourceBus)
+                                .arg(s.txSourceMessage));
+                    else if (!source->isReceive())
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("sent on receipt of CAN %1 '%2', which is not a receive "
+                                           "message — only a received frame is forwarded")
+                                .arg(s.txSourceBus)
+                                .arg(s.txSourceMessage));
+                    else {
+                        if (!config.bus[s.txSourceBus - 1].enabled)
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("forwards CAN %1 '%2', whose bus mode is Off — "
+                                               "nothing arrives to forward")
+                                    .arg(s.txSourceBus)
+                                    .arg(s.txSourceMessage));
+                        // A received frame longer than 8 bytes, its length kept,
+                        // onto a classic bus.
+                        const bool longSource = source->fd && config.bus[s.txSourceBus - 1].isFd();
+                        if (s.txKeepLength && longSource && !bus.isFd())
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("keeps the received length, but CAN %1 runs "
+                                               "classic: a frame of more than 8 bytes %2")
+                                    .arg(busIdx + 1)
+                                    .arg(config.capacity().fdClassicDrop()
+                                             ? QStringLiteral("is dropped and counted in Device "
+                                                              "CAN%1 Tx Dropped")
+                                                   .arg(busIdx + 1)
+                                             : QStringLiteral("goes as its first 8 bytes")));
+                        if (!s.txKeepLength && s.messageLengthBytes > source->messageLengthBytes)
+                            add(ValidationIssue::Info, loc,
+                                QStringLiteral("%1 bytes, longer than the %2 '%3' receives — the "
+                                               "bytes past the received frame are 0 unless a "
+                                               "channel fills them")
+                                    .arg(s.messageLengthBytes)
+                                    .arg(source->messageLengthBytes)
+                                    .arg(s.txSourceMessage));
+                    }
+                }
+                if (s.counterEnabled) {
+                    if (!config.capacity().aliveCounters())
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("has an alive counter, which %1").arg(needs21));
+                    const int bits = s.counterBits;
+                    if (bits < 1 || bits > MSGOPT_COUNTER_BITS_MAX) {
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("an alive counter is 1 to 16 bits, not %1").arg(bits));
+                    } else {
+                        const QList<int> where = counterBitPositions(s);
+                        const bool inside =
+                            where.size() == bits
+                            && std::all_of(where.cbegin(), where.cend(), [&](int pos) {
+                                   return pos < s.messageLengthBytes * 8;
+                               });
+                        if (!inside)
+                            add(ValidationIssue::Error, loc,
+                                QStringLiteral("the alive counter at start bit %1 runs off the end "
+                                               "of the %2-byte message")
+                                    .arg(s.counterStartBit)
+                                    .arg(s.messageLengthBytes));
+                        const int top = (1 << bits) - 1;
+                        if (s.counterMax >= s.counterMin && s.counterMax > top)
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("the alive counter's maximum %1 is past what %2 bits "
+                                               "hold: it counts to %3")
+                                    .arg(s.counterMax)
+                                    .arg(bits)
+                                    .arg(top));
+                        if (s.counterMin > top)
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("the alive counter's minimum %1 is past what %2 bits "
+                                               "hold")
+                                    .arg(s.counterMin)
+                                    .arg(bits));
+                        if (s.counterMin == s.counterMax)
+                            add(ValidationIssue::Info, loc,
+                                QStringLiteral("the alive counter runs %1..%1 — one value, so it "
+                                               "never changes")
+                                    .arg(s.counterMin));
+                    }
                 }
                 if (s.compound) {
                     bool anyIdentRows = false;
@@ -496,10 +826,97 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
             }
             if (s.isCrc8()) {
                 ++crc8Sections;
-                crc8Records += config.capacity().crc8LongRules()
-                                   ? qMax(1, (int(s.crcElements.size()) + CRC8_V2_RECORD_ELEMENTS - 1)
-                                                 / CRC8_V2_RECORD_ELEMENTS)
-                                   : 1;
+                const bool dataIdList =
+                    config.capacity().crc8Algorithms()
+                    && std::any_of(s.crcElements.cbegin(), s.crcElements.cend(),
+                                   [](const CommsSection::CrcElement &el) {
+                                       return el.type == CommsSection::CrcElement::DataId;
+                                   });
+                crc8Records += (config.capacity().crc8LongRules()
+                                    ? qMax(1, (int(s.crcElements.size()) + CRC8_V2_RECORD_ELEMENTS - 1)
+                                                  / CRC8_V2_RECORD_ELEMENTS)
+                                    : 1)
+                               + (dataIdList ? 1 : 0); // a Data ID list is a record of its own
+                // THE CHECKSUM RULE (a CAN Triple 2.0 from 2.1.0): beside a CRC-8 at
+                // a byte, a CRC-16, a SUM or an XOR, of any width and place.
+                {
+                    const bool beyondCrc8 = s.crcAlgorithm != CHKALGO_CRC || s.crcWidth != 8
+                                            || s.crcBitOffset != 0 || s.crcNegate || s.crcNibbles;
+                    if (beyondCrc8 && !config.capacity().crc8Algorithms())
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("a checksum other than a CRC-8 at a byte (a CRC-16, a "
+                                           "SUM or an XOR, another width or place) needs a CAN "
+                                           "Triple 2.0 on firmware 2.1.0 or later (File > Target "
+                                           "Firmware…)"));
+                    const bool crc = s.crcAlgorithm == CHKALGO_CRC;
+                    if (crc && s.crcWidth != 8 && s.crcWidth != 16)
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("a CRC is 8 or 16 bits, not %1").arg(s.crcWidth));
+                    if (!crc && (s.crcWidth < 4 || s.crcWidth > 16))
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("a %1 is 4 to 16 bits, not %2")
+                                .arg(s.crcAlgorithm == CHKALGO_SUM ? QStringLiteral("SUM")
+                                                                   : QStringLiteral("XOR"))
+                                .arg(s.crcWidth));
+                    const int width = crc ? (s.crcWidth > 8 ? 16 : 8) : qBound(4, s.crcWidth, 16);
+                    const int top = width >= 16 ? 0xFFFF : (1 << width) - 1;
+                    const auto tooWide = [&](int v, const QString &what) {
+                        if (v > top)
+                            add(ValidationIssue::Error, loc,
+                                QStringLiteral("the %1 0x%2 is wider than the %3-bit checksum")
+                                    .arg(what, QString::number(v, 16).toUpper())
+                                    .arg(width));
+                    };
+                    if (crc)
+                        tooWide(s.crcPolynomial, QStringLiteral("polynomial"));
+                    tooWide(s.crcInitValue, crc ? QStringLiteral("seed") : QStringLiteral("start value"));
+                    tooWide(s.crcFinalXor, QStringLiteral("final XOR"));
+                    if (crc && (s.crcNibbles || s.crcNegate))
+                        add(ValidationIssue::Warning, loc,
+                            QStringLiteral("nibbles and negation are a SUM's or an XOR's: a CRC "
+                                           "ignores them"));
+                    if (!crc && (s.crcRefIn || s.crcRefOut))
+                        add(ValidationIssue::Warning, loc,
+                            QStringLiteral("reflection is a CRC's: a SUM or an XOR ignores it"));
+                    const QList<int> where = checksumBitPositions(s);
+                    if (where.size() != width
+                        || std::any_of(where.cbegin(), where.cend(),
+                                       [&](int pos) { return pos >= s.messageLengthBytes * 8; }))
+                        add(ValidationIssue::Error, loc,
+                            QStringLiteral("the %1-bit checksum at byte %2 bit %3 runs off the end "
+                                           "of the %4-byte message")
+                                .arg(width)
+                                .arg(s.crcByteLocation)
+                                .arg(s.crcBitOffset)
+                                .arg(s.messageLengthBytes));
+                    for (int e = 0; e < s.crcElements.size(); ++e) {
+                        const CommsSection::CrcElement &el = s.crcElements[e];
+                        if (el.type != CommsSection::CrcElement::Length
+                            && el.type != CommsSection::CrcElement::DataId)
+                            continue;
+                        if (!config.capacity().crc8Algorithms())
+                            add(ValidationIssue::Error, loc,
+                                QStringLiteral("CRC element %1 feeds the frame's %2, which needs a "
+                                               "CAN Triple 2.0 on firmware 2.1.0 or later")
+                                    .arg(e + 1)
+                                    .arg(el.type == CommsSection::CrcElement::Length
+                                             ? QStringLiteral("length")
+                                             : QStringLiteral("Data ID")));
+                        else if (el.type == CommsSection::CrcElement::DataId
+                                 && el.value >= s.messageLengthBytes)
+                            add(ValidationIssue::Warning, loc,
+                                QStringLiteral("CRC element %1 reads its counter from frame byte "
+                                               "%2, past the %3-byte message — it always picks "
+                                               "the first Data ID")
+                                    .arg(e + 1)
+                                    .arg(el.value)
+                                    .arg(s.messageLengthBytes));
+                    }
+                    if (dataIdList && s.crcDataIds.size() != CRC8_DATAID_COUNT)
+                        add(ValidationIssue::Warning, loc,
+                            QStringLiteral("the Data ID list has %1 of its 16 IDs — the rest are 0")
+                                .arg(s.crcDataIds.size()));
+                }
                 // The recipe's own coherence. These sit inside checkSection on
                 // purpose: a concealed section's CRC findings collapse with the
                 // rest of its detail, since a byte location or an element index
@@ -755,6 +1172,20 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
             if (s.isCrc8())
                 addWriter(s.crcChannel,
                           QStringLiteral("CAN %1 · %2 (CRC)").arg(busIdx + 1).arg(s.name));
+    // So are an alive counter's channel and a masked receive's identifier
+    // channel (2.1.0): the unit tells each its value.
+    for (int busIdx = 0; busIdx < 3; ++busIdx)
+        for (const CommsSection &s : config.bus[busIdx].sections) {
+            if (s.isTransmit() && s.counterEnabled)
+                addWriter(s.counterChannel,
+                          QStringLiteral("CAN %1 · %2 (alive counter)").arg(busIdx + 1).arg(s.name));
+            if (s.isReceive() && s.rxMasked)
+                addWriter(s.rxIdChannel,
+                          QStringLiteral("CAN %1 · %2 (identifier)").arg(busIdx + 1).arg(s.name));
+            if (s.isDiagAnswer() && !s.diagCountChannel.isEmpty())
+                addWriter(s.diagCountChannel,
+                          QStringLiteral("CAN %1 · %2 (answers)").arg(busIdx + 1).arg(s.name));
+        }
     for (int i = 0; i < config.mathRows.size(); ++i)
         if (config.mathRows[i].active)
             addWriter(config.mathRows[i].destChannel, QStringLiteral("Math %1").arg(i + 1));
@@ -773,21 +1204,20 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
         if (config.integratorRows[i].active)
             addWriter(config.integratorRows[i].outputChannel,
                       QStringLiteral("Integrator %1").arg(i + 1));
+    for (int i = 0; i < config.pidRows.size(); ++i)
+        if (config.pidRows[i].active)
+            addWriter(config.pidRows[i].outputChannel,
+                      QStringLiteral("PID Controller %1").arg(i + 1));
     for (int i = 0; i < config.constantRows.size(); ++i)
         if (config.constantRows[i].active)
             addWriter(config.constantRows[i].name, QStringLiteral("Constant %1").arg(i + 1));
     // Tables write their output channel too. Skipped when they generate nothing
     // on the device, matching generatedChannelNames() and the mapper: an
     // inactive table, or one with no sites.
-    for (int i = 0; i < config.table2x16Rows.size(); ++i) {
-        const Table2x16Row &t = config.table2x16Rows[i];
-        if (t.active && !t.xSites.isEmpty())
-            addWriter(t.outputChannel, QStringLiteral("Table 2x16 %1").arg(i + 1));
-    }
-    for (int i = 0; i < config.table8x8Rows.size(); ++i) {
-        const Table8x8Row &t = config.table8x8Rows[i];
-        if (t.active && !t.xSites.isEmpty() && !t.ySites.isEmpty())
-            addWriter(t.outputChannel, QStringLiteral("Table 8x8 %1").arg(i + 1));
+    for (int i = 0; i < config.tables.size(); ++i) {
+        const LookupTable &t = config.tables[i];
+        if (t.active && t.xCount() > 0 && t.yCount() > 0)
+            addWriter(t.outputChannel, QStringLiteral("Table %1").arg(i + 1));
     }
     // Sorted, so two runs of the same document report in the same order rather
     // than in QHash bucket order.
@@ -859,6 +1289,53 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
         }
         if (m.destChannel.isEmpty())
             add(ValidationIssue::Error, loc, QStringLiteral("no destination channel"));
+        // An average (MATH_OP_EMA) runs on a CAN Triple 2.0 from 2.0.12 alone,
+        // and a constant time constant of 0 or below averages nothing.
+        if (m.op == MATH_OP_EMA) {
+            if (!config.capacity().movingAverages())
+                add(ValidationIssue::Error, loc,
+                    QStringLiteral("an exponential moving average, which this configuration's "
+                                   "target does not run (it needs a CAN Triple 2.0 on firmware "
+                                   "2.0.12 or later: File > Target Firmware…)"));
+            else if (!m.bIsChannel && !(m.bConst > 0.0))
+                add(ValidationIssue::Warning, loc,
+                    QStringLiteral("an exponential moving average with a time constant of %1 s "
+                                   "averages nothing: its output is input A")
+                        .arg(m.bConst));
+        } else if (m.op >= MATH_OP_RATE && m.op <= MATH_OP_MINHOLD) {
+            // The other ops with a memory: a CAN Triple 2.0 from 2.1.0.
+            if (!config.capacity().memoryMaths())
+                add(ValidationIssue::Error, loc,
+                    QStringLiteral("%1, which this configuration's target does not run (it needs "
+                                   "a CAN Triple 2.0 on firmware 2.1.0 or later: File > Target "
+                                   "Firmware…)")
+                        .arg(QString::fromLatin1(mathOpName(m.op))));
+            else if (m.op == MATH_OP_SLEW && !m.bIsChannel && !(m.bConst > 0.0))
+                add(ValidationIssue::Info, loc,
+                    QStringLiteral("SLEW with a rate of %1 a second limits nothing: its output "
+                                   "follows input A at once")
+                        .arg(m.bConst));
+            else if (m.op == MATH_OP_HOLD && !m.bIsChannel)
+                add(ValidationIssue::Warning, loc,
+                    QStringLiteral("HOLD with a constant B %1: give B a channel that says when to "
+                                   "follow input A")
+                        .arg(m.bConst > 0.0 ? QStringLiteral("above 0 always follows A")
+                                            : QStringLiteral("of 0 or below never does")));
+            else if ((m.op == MATH_OP_MAXHOLD || m.op == MATH_OP_MINHOLD) && !m.bIsChannel
+                     && m.bConst > 0.0)
+                add(ValidationIssue::Warning, loc,
+                    QStringLiteral("%1 with a constant B above 0 starts again every pass, so its "
+                                   "output is input A: give B a channel that goes above 0 to "
+                                   "start it again, or 0 to keep the %2 since the configuration "
+                                   "loaded")
+                        .arg(QString::fromLatin1(mathOpName(m.op)),
+                             m.op == MATH_OP_MAXHOLD ? QStringLiteral("highest")
+                                                     : QStringLiteral("lowest")));
+        } else if (!config.capacity().runsMathOp(m.op)) {
+            add(ValidationIssue::Error, loc,
+                QStringLiteral("operation %1, which this configuration's target does not run")
+                    .arg(m.op));
+        }
     }
     for (int i = 0; i < config.conditionRows.size(); ++i) {
         const ConditionRow &c = config.conditionRows[i];
@@ -977,6 +1454,23 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                                          const QString &side) {
         checkMessageRef(src.messageBus, src.message, loc, side);
     };
+    // MESSAGE EVENTS ON A CAN TRIPLE (1.x), AND A 2.0 BEFORE 2.0.3
+    // (DeviceCapacity::actsOnEveryMessageEvent). Its timers read their message
+    // triggers on the 10 ms pass alone, after each received frame's own
+    // evaluation has spent the event, and its counters step on an event only
+    // when their previous evaluation saw none. Measured on the 1.x engine on the
+    // host (2026-11-03): a timer started on a received message never started,
+    // and a counter took 10 back-to-back frames as 1 step, and a message it sent
+    // every 10 ms over a quiet second as 1 step for 100 frames. The firmware is
+    // frozen, so the configuration is told instead (help: timers.html and
+    // counters.html, #messages-1x).
+    const bool eventsSeenOnce = !config.capacity().actsOnEveryMessageEvent();
+    const QString eventsUnit = config.capacity().isCanTriple2()
+                                   ? QStringLiteral("a CAN Triple 2.0 before firmware 2.0.3")
+                                   : QStringLiteral("a CAN Triple");
+    const auto messageName = [](int bus, const QString &name) {
+        return QStringLiteral("CAN %1 '%2'").arg(bus).arg(name);
+    };
     for (int i = 0; i < config.counterRows.size(); ++i) {
         const CounterRow &c = config.counterRows[i];
         if (!c.active)
@@ -1033,6 +1527,33 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
         if (c.maxValue <= c.minValue)
             add(ValidationIssue::Warning, loc,
                 QStringLiteral("maximum must exceed minimum"));
+        // Up and Down only: the inputs that count. A Reset missed the same way
+        // finds the counter still at its reset value (nothing ran between the
+        // two events), and Enable is a level.
+        if (eventsSeenOnce && c.readsUpDown()) {
+            const auto warnEvents = [&](const ct::CounterSource &src, const QString &side) {
+                if (!src.isMessage() || src.message.isEmpty())
+                    return;
+                const QString what = messageName(src.messageBus, src.message);
+                if (src.kind == int(ct::COUNTER_SRC_MSG_TX))
+                    add(ValidationIssue::Warning, loc,
+                        QStringLiteral("%1: on %2, transmissions of %3 with no configured "
+                                       "message received between them can count as one step: a "
+                                       "message sent every 10 ms or faster counts once and then "
+                                       "stops (a CAN Triple 2.0 from firmware 2.0.3 counts them)")
+                            .arg(side, eventsUnit, what));
+                else
+                    add(ValidationIssue::Warning, loc,
+                        QStringLiteral("%1: on %2, frames of %3 with no other configured message "
+                                       "received and no 10 ms pass between them count as one "
+                                       "step, so bursts, and a message faster than every 10 ms, "
+                                       "are under-counted (a CAN Triple 2.0 from firmware 2.0.3 "
+                                       "counts every frame)")
+                            .arg(side, eventsUnit, what));
+            };
+            warnEvents(c.upSource, QStringLiteral("up"));
+            warnEvents(c.downSource, QStringLiteral("down"));
+        }
     }
 
     // "Preserve value" retains a value across power cycles, and a unit keeps
@@ -1110,6 +1631,32 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
         else if (unset(t.startTerm))
             add(ValidationIssue::Warning, loc,
                 QStringLiteral("timer has no start trigger — it never starts"));
+        if (eventsSeenOnce) {
+            const auto warnTrigger = [&](const ConditionTermRow &tr, const QString &side) {
+                if (!tr.isMessageOp() || tr.aMessage.isEmpty())
+                    return;
+                const QString what = messageName(tr.aMessageBus, tr.aMessage);
+                if (tr.op == int(ct::COND_OP_MSG_RX))
+                    add(ValidationIssue::Warning, loc,
+                        QStringLiteral("%1: %2 received never fires on %3, which reads a timer's "
+                                       "message triggers on its 10 ms pass, after each frame has "
+                                       "used its event — trigger the timer from a Momentary User "
+                                       "Condition whose Set is that \"was received\" comparison "
+                                       "instead (a CAN Triple 2.0 from firmware 2.0.3 runs the "
+                                       "timer on the frame)")
+                            .arg(side, what, eventsUnit));
+                else
+                    add(ValidationIssue::Warning, loc,
+                        QStringLiteral("%1: %2 transmitted fires on %3 only when no configured "
+                                       "message is received between the transmission and the "
+                                       "next 10 ms pass — trigger the timer from a Momentary User "
+                                       "Condition whose Set is that \"was transmitted\" "
+                                       "comparison instead")
+                            .arg(side, what, eventsUnit));
+            };
+            warnTrigger(t.startTerm, QStringLiteral("start"));
+            warnTrigger(t.stopTerm, QStringLiteral("stop"));
+        }
         if (t.rollover && t.limitValue <= 0.0)
             add(ValidationIssue::Warning, loc,
                 QStringLiteral("roll-over needs a positive limit value"));
@@ -1179,6 +1726,87 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                     : QStringLiteral("no reset channel — the total can only be cleared by "
                                      "power-cycling the device"));
     }
+    // PID controllers (a CAN Triple 2.0 from firmware 2.1.0).
+    for (int i = 0; i < config.pidRows.size(); ++i) {
+        const PidRow &p = config.pidRows[i];
+        if (!p.active)
+            continue;
+        const QString loc = QStringLiteral("PID Controller %1").arg(i + 1);
+        if (!config.capacity().pidControllers())
+            add(ValidationIssue::Error, loc,
+                QStringLiteral("a PID controller, which this configuration's target does not run "
+                               "(it needs a CAN Triple 2.0 on firmware 2.1.0 or later: File > "
+                               "Target Firmware…)"));
+        if (p.outputChannel.isEmpty())
+            add(ValidationIssue::Error, loc, QStringLiteral("no output channel"));
+        if (p.measureChannel.isEmpty())
+            add(ValidationIssue::Error, loc, QStringLiteral("no measured channel"));
+        else
+            checkInput(p.measureChannel, loc, QStringLiteral("measured"));
+        // A setpoint or gain said to be a channel and naming none is an
+        // unfinished row; one that names a channel is a reference.
+        const auto valueOrChannel = [&](bool isChannel, const QString &name, const QString &what) {
+            if (!isChannel)
+                return;
+            if (name.isEmpty())
+                add(ValidationIssue::Error, loc, QStringLiteral("no %1 channel selected").arg(what));
+            else
+                checkInput(name, loc, what);
+        };
+        valueOrChannel(p.setpointIsChannel, p.setpointChannel, QStringLiteral("setpoint"));
+        valueOrChannel(p.kpIsChannel, p.kpChannel, QStringLiteral("Kp"));
+        valueOrChannel(p.kiIsChannel, p.kiChannel, QStringLiteral("Ki"));
+        valueOrChannel(p.kdIsChannel, p.kdChannel, QStringLiteral("Kd"));
+        checkInput(p.feedForwardChannel, loc, QStringLiteral("feed-forward"));
+        checkInput(p.enableChannel, loc, QStringLiteral("enable"));
+        checkInput(p.trackChannel, loc, QStringLiteral("track"));
+        checkInput(p.resetChannel, loc, QStringLiteral("reset"));
+        // Measuring its own output closes no loop: the error is the setpoint
+        // less what it just wrote.
+        if (!p.outputChannel.isEmpty()
+            && p.measureChannel.compare(p.outputChannel, Qt::CaseInsensitive) == 0)
+            add(ValidationIssue::Warning, loc,
+                QStringLiteral("measures its own output ('%1') — the measured channel should be "
+                               "what the output moves, read back from the vehicle")
+                    .arg(p.outputChannel));
+        const bool gainsFixed = !p.kpIsChannel && !p.kiIsChannel && !p.kdIsChannel;
+        if (gainsFixed && p.kp == 0.0 && p.ki == 0.0 && p.kd == 0.0)
+            add(ValidationIssue::Warning, loc,
+                QStringLiteral("every gain is 0, so the output is only the feed-forward (or 0)"));
+        // A reverse-acting loop takes every gain negative; a mix pulls two ways.
+        if (gainsFixed) {
+            const auto sign = [](double v) { return v > 0.0 ? 1 : v < 0.0 ? -1 : 0; };
+            const int signs[3] = {sign(p.kp), sign(p.ki), sign(p.kd)};
+            bool pos = false, neg = false;
+            for (int s : signs) {
+                pos = pos || s > 0;
+                neg = neg || s < 0;
+            }
+            if (pos && neg)
+                add(ValidationIssue::Warning, loc,
+                    QStringLiteral("the gains have opposite signs (Kp %1, Ki %2, Kd %3) — a "
+                                   "reverse-acting loop (more output, lower measurement) takes "
+                                   "all three negative")
+                        .arg(p.kp).arg(p.ki).arg(p.kd));
+        }
+        // Without output limits the integral is held by nothing while the
+        // loop cannot reach its setpoint, and winds up.
+        const bool integrates = p.kiIsChannel || p.ki != 0.0;
+        if (integrates && !(p.outMax > p.outMin) && !(p.iMax > p.iMin))
+            add(ValidationIssue::Warning, loc,
+                QStringLiteral("no output limits and no integral limits — while the setpoint is "
+                               "out of reach the integral grows without bound, and takes as long "
+                               "to unwind; set the output's limits to what the actuator can do"));
+        if (!p.trackChannel.isEmpty() && p.enableChannel.isEmpty())
+            add(ValidationIssue::Info, loc,
+                QStringLiteral("a track channel is followed only while the controller is disabled, "
+                               "and no enable channel ever disables it"));
+        if ((p.kdIsChannel || p.kd != 0.0) && !(p.derivativeFilter > 0.0))
+            add(ValidationIssue::Info, loc,
+                QStringLiteral("the derivative is not smoothed: noise on the measured channel "
+                               "reaches the output amplified — a filter of a few passes "
+                               "(0.02–0.05 s) usually helps"));
+    }
     for (int i = 0; i < config.constantRows.size(); ++i) {
         const ConstantRow &k = config.constantRows[i];
         if (!k.active)
@@ -1212,43 +1840,103 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                 break;
             }
     };
-    for (int i = 0; i < config.table2x16Rows.size(); ++i) {
-        const Table2x16Row &t = config.table2x16Rows[i];
+    // What the target runs: tables of any size and type on a CAN Triple 2.0
+    // from 2.0.12, a 2x16 or an 8x8 in floats on any other, and no 3-axis
+    // table there (lookup_table.h).
+    const DeviceCapacity &tableTarget = config.capacity();
+    const bool anyShape = tableTarget.flexibleTables();
+    const QString needs2012 = QStringLiteral(" (more needs a CAN Triple 2.0 on firmware 2.0.12 or "
+                                             "later: File > Target Firmware…)");
+    for (int i = 0; i < config.tables.size(); ++i) {
+        const LookupTable &t = config.tables[i];
         if (!t.active)
             continue;
-        const QString loc = QStringLiteral("Table 2x16 %1").arg(i + 1);
+        const QString loc = QStringLiteral("Table %1").arg(i + 1);
         if (t.outputChannel.isEmpty())
             add(ValidationIssue::Error, loc, QStringLiteral("no output channel name"));
-        if (t.xSites.isEmpty()) {
+        if (t.x.sites.isEmpty() || (t.hasY() && t.y.sites.isEmpty())
+            || (t.hasZ() && t.z.sites.isEmpty())) {
             add(ValidationIssue::Warning, loc, QStringLiteral("has no sites — it generates nothing"));
             continue;
         }
-        if (t.outputs.size() != t.xSites.size())
+        if (t.values.size() != t.cellCount())
             add(ValidationIssue::Error, loc,
-                QStringLiteral("each site needs an output (%1 sites, %2 outputs)")
-                    .arg(t.xSites.size()).arg(t.outputs.size()));
-        checkAxis(t.xChannel, loc, QStringLiteral("input"));
-        checkAscending(t.xSites, loc, QStringLiteral("input"));
-    }
-    for (int i = 0; i < config.table8x8Rows.size(); ++i) {
-        const Table8x8Row &t = config.table8x8Rows[i];
-        if (!t.active)
-            continue;
-        const QString loc = QStringLiteral("Table 8x8 %1").arg(i + 1);
-        if (t.outputChannel.isEmpty())
-            add(ValidationIssue::Error, loc, QStringLiteral("no output channel name"));
-        if (t.xSites.isEmpty() || t.ySites.isEmpty()) {
-            add(ValidationIssue::Warning, loc, QStringLiteral("has no sites — it generates nothing"));
+                t.hasZ()   ? QStringLiteral("each Z site's grid needs a value per cell (%1 X x %2 Y x "
+                                            "%3 Z, %4 values)")
+                                 .arg(t.xCount()).arg(t.yCount()).arg(t.zCount()).arg(t.values.size())
+                : t.hasY() ? QStringLiteral("the grid needs a value per cell (%1 X x %2 Y, %3 values)")
+                                 .arg(t.xCount()).arg(t.yCount()).arg(t.values.size())
+                           : QStringLiteral("each X site needs a value (%1 sites, %2 values)")
+                                 .arg(t.xCount()).arg(t.values.size()));
+        checkAxis(t.x.channel, loc, QStringLiteral("X"));
+        checkAscending(t.x.sites, loc, QStringLiteral("X"));
+        if (t.hasY()) {
+            checkAxis(t.y.channel, loc, QStringLiteral("Y"));
+            checkAscending(t.y.sites, loc, QStringLiteral("Y"));
+        }
+        if (t.hasZ()) {
+            checkAxis(t.z.channel, loc, QStringLiteral("Z"));
+            checkAscending(t.z.sites, loc, QStringLiteral("Z"));
+        }
+        const int most = maxTableSites(tableTarget, t.axes);
+        if (most == 0) { // a 3-axis table, on a target with the 2x16 and 8x8 alone
+            add(ValidationIssue::Error, loc,
+                QStringLiteral("a 3-axis table, which this configuration's target does not run "
+                               "(it needs a CAN Triple 2.0 on firmware 2.0.12 or later: File > "
+                               "Target Firmware…)"));
             continue;
         }
-        if (t.outputs.size() != t.xSites.size() * t.ySites.size())
+        if (t.xCount() > most || t.yCount() > most || t.zCount() > most) {
             add(ValidationIssue::Error, loc,
-                QStringLiteral("the filled grid needs an output per cell (%1 X x %2 Y, %3 outputs)")
-                    .arg(t.xSites.size()).arg(t.ySites.size()).arg(t.outputs.size()));
-        checkAxis(t.xChannel, loc, QStringLiteral("X"));
-        checkAxis(t.yChannel, loc, QStringLiteral("Y"));
-        checkAscending(t.xSites, loc, QStringLiteral("X"));
-        checkAscending(t.ySites, loc, QStringLiteral("Y"));
+                (t.hasZ()   ? QStringLiteral("%1 x %2 x %3 sites, but this configuration's target "
+                                             "runs a 3-axis table of at most %4 a side")
+                                  .arg(t.xCount()).arg(t.yCount()).arg(t.zCount()).arg(most)
+                 : t.hasY() ? QStringLiteral("%1 x %2 sites, but this configuration's target runs "
+                                             "a 2-axis table of at most %3 x %3")
+                                  .arg(t.xCount()).arg(t.yCount()).arg(most)
+                            : QStringLiteral("%1 sites, but this configuration's target runs a "
+                                             "1-axis table of at most %2")
+                                  .arg(t.xCount()).arg(most))
+                    + (anyShape ? QString() : needs2012));
+            continue;
+        }
+        if (!anyShape)
+            continue; // the 2x16 and 8x8 keep floats: every number goes as it is
+        // Kept in their types: every site in its axis's, and the values in the
+        // output's, or as floats when one does not fit (packTable).
+        const auto axisFits = [&](const TableAxis &axis, const QString &name) {
+            const TableNumberType type = resolveAxisType(config, axis);
+            for (int k = 0; k < axis.sites.size(); ++k)
+                if (!fitsNumberType(axis.sites[k], type)) {
+                    add(ValidationIssue::Error, loc,
+                        QStringLiteral("%1 site %2 (%3) does not fit the axis's type, %4 with %5 "
+                                       "decimal places%6 — change the site or the axis's type")
+                            .arg(name)
+                            .arg(k + 1)
+                            .arg(axis.sites[k])
+                            .arg(type.dataType)
+                            .arg(type.decimalPlaces)
+                            .arg(axis.channelType ? QStringLiteral(" (its channel's)") : QString()));
+                    return;
+                }
+        };
+        axisFits(t.x, QStringLiteral("X"));
+        if (t.hasY())
+            axisFits(t.y, QStringLiteral("Y"));
+        if (t.hasZ())
+            axisFits(t.z, QStringLiteral("Z"));
+        const TableNumberType vt = tableValueType(config, t);
+        for (int k = 0; k < t.values.size(); ++k)
+            if (!fitsNumberType(t.values[k], vt)) {
+                add(ValidationIssue::Warning, loc,
+                    QStringLiteral("value %1 (%2) is not a %3 with %4 decimal places, the output's "
+                                   "type — the table keeps its values as floats")
+                        .arg(k + 1)
+                        .arg(t.values[k])
+                        .arg(vt.dataType)
+                        .arg(vt.decimalPlaces));
+                break;
+            }
     }
 
     // Transmitting a channel READS it — every channel is transmittable, and
@@ -1268,6 +1956,19 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                             QStringLiteral("transmitted channel has no generator yet "
                                            "(receive row or calculation) — the frame carries "
                                            "its default value"));
+    // So does a UDS request's channel over its bytes (2.1.0).
+    for (int busIdx = 0; busIdx < 3; ++busIdx)
+        for (const CommsSection &s : config.bus[busIdx].sections)
+            if (s.isUds())
+                for (const CommsChannelRow &row : s.udsRequestRows)
+                    if (!row.channelName.isEmpty()
+                        && !generated.contains(row.channelName.toLower()))
+                        add(ValidationIssue::Info,
+                            QStringLiteral("CAN %1 · %2 · %3")
+                                .arg(busIdx + 1).arg(s.name, row.channelName),
+                            QStringLiteral("carried in the request, but nothing writes it yet "
+                                           "(receive row, calculation or script) — the request "
+                                           "carries its default value"));
 
     // Channels defined in the catalogue but not generated, used, or referenced
     // by anything (typically left behind after removing a message). Info only —
@@ -1302,16 +2003,28 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
     // build's constants. On a target that takes a plan that is each table's
     // ceiling, and the budget below is what binds.
     const auto holds = [&mapped](DeviceTable t) { return mapped.tables.capacity.limitOf(t); };
+    // The tables as the target keeps them: lookup tables of any shape on a CAN
+    // Triple 2.0 from 2.0.12 (their chunks are the budget's business, below),
+    // the 2x16 and 8x8 on any other. The 8x8 figure counts DEFINITIONS, which
+    // is the capacity a user can exhaust. Its grid rows are a second device
+    // table of eight rows per definition, but every table always contributes
+    // exactly eight of them, so that count can never run out first and
+    // reporting it would be one more number saying the same thing.
+    const QString tablesUsage =
+        mapped.tables.capacity.flexibleTables()
+            ? QStringLiteral("%1/%2 lookup tables")
+                  .arg(mapped.tables.tableDefs.size())
+                  .arg(holds(DeviceTable::TableDefs))
+            : QStringLiteral("%1/%2 2x16 + %3/%4 8x8 tables")
+                  .arg(mapped.tables.tables2x16Def.size())
+                  .arg(holds(DeviceTable::Tables2x16Def))
+                  .arg(mapped.tables.tables8x8Def.size())
+                  .arg(holds(DeviceTable::Tables8x8Def));
     add(ValidationIssue::Info, QStringLiteral("Device usage"),
-        // The 8x8 figure counts DEFINITIONS, which is the capacity a user can
-        // exhaust. Its grid rows are a second device table of eight rows per
-        // definition, but every table always contributes exactly eight of
-        // them, so that count can never run out first and reporting it would
-        // be one more number saying the same thing.
         QStringLiteral("%1/%2 messages (%3 receive + %4 transmit), %5/%6 signals, "
                        "%7/%8 math, %9/%10 conditions, %11/%12 counters, %13/%14 timers, "
-                       "%15/%16 constants, %17/%18 relays, %19/%20 2x16 + %21/%22 8x8 tables, "
-                       "%23/%24 integrators, %25/%26 %27%28")
+                       "%15/%16 constants, %17/%18 relays, %19, "
+                       "%20/%21 integrators, %22/%23 %24%25")
             .arg(mapped.tables.messages.size()).arg(holds(DeviceTable::Messages))
             .arg(rxCount).arg(txCount)
             .arg(mapped.tables.signalConfigs.size()).arg(holds(DeviceTable::Signals))
@@ -1321,8 +2034,7 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
             .arg(mapped.tables.timers.size()).arg(holds(DeviceTable::Timers))
             .arg(mapped.tables.constants.size()).arg(holds(DeviceTable::Constants))
             .arg(mapped.tables.relays.size()).arg(holds(DeviceTable::Relays))
-            .arg(mapped.tables.tables2x16Def.size()).arg(holds(DeviceTable::Tables2x16Def))
-            .arg(mapped.tables.tables8x8Def.size()).arg(holds(DeviceTable::Tables8x8Def))
+            .arg(tablesUsage)
             .arg(mapped.tables.integrators.size()).arg(holds(DeviceTable::Integrators))
             .arg(mapped.tables.crc8.size()).arg(holds(DeviceTable::Crc8))
             // Records where a rule may take several (long rules), rules elsewhere.
@@ -1333,7 +2045,12 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
             .arg(mapped.tables.capacity.udsRequests()
                      ? QStringLiteral(", %1/%2 UDS requests")
                            .arg(mapped.tables.uds.size()).arg(holds(DeviceTable::Uds))
-                     : QString()));
+                     : QString())
+            // And the PID controllers, likewise only where the target has them.
+            + (mapped.tables.capacity.pidControllers()
+                   ? QStringLiteral(", %1/%2 PID controllers")
+                         .arg(mapped.tables.pid.size()).arg(holds(DeviceTable::Pid))
+                   : QString()));
 
     // THE BUDGET, on a target that takes a plan (a CAN Triple 2.0 from phase
     // 4): what the tables take of its configuration storage, working memory
@@ -1357,7 +2074,7 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
         const qint64 references = planReferences(mapped.tables);
         const int valueNames = valueNamesOf(mapped.tables);
         const int notes = notesSlotsOf(mapped.tables);
-        const qint64 udsBytes = planUdsBytes(mapped.tables);
+        const qint64 udsBytes = planBufferBytes(mapped.tables);
         for (const QString &shortfall :
              countsExceeding(counts, target, references, valueNames, notes, udsBytes))
             add(ValidationIssue::Error, QStringLiteral("Device budget"),
@@ -1378,6 +2095,13 @@ QList<ValidationIssue> validateConfiguration(const Configuration &config)
                          locale.toString(target.plan.labelRegionBytes)));
         }
     }
+
+    // OBD-II answers (2.1.0): a "PIDs supported" answer that no longer says
+    // what its address answers, or a PID no such answer leads a scan tool to.
+    for (int busIdx = 0; busIdx < 3; ++busIdx)
+        for (const auto &m : obdSupportedMismatches(config, busIdx))
+            add(ValidationIssue::Warning,
+                QStringLiteral("CAN %1 · %2").arg(busIdx + 1).arg(m.first), m.second);
 
     return issues;
 }

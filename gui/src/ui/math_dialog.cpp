@@ -15,10 +15,12 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QRadioButton>
+#include <QStandardItemModel>
 #include <QTreeWidget>
 #include <QTreeWidgetItem>
 #include <QVBoxLayout>
 
+#include "../model/target_features.h"
 #include "../protocol/wire_structs.h"
 #include "channel_field.h"
 #include "select_channel_dialog.h"
@@ -48,14 +50,35 @@ public:
         opLayout->addWidget(new QLabel(QObject::tr("Operation:"), this));
         m_opCombo = new QComboBox(this);
         m_opCombo->addItems(MathDialog::opNames());
+        // An op the target does not run is greyed with the reason. A row
+        // already of it stays so until changed, and Check Channels says why it
+        // cannot go.
+        if (auto *model = qobject_cast<QStandardItemModel *>(m_opCombo->model()))
+            for (int op = 0; op < model->rowCount(); ++op)
+                if (!m_config->capacity().runsMathOp(op))
+                    if (QStandardItem *item = model->item(op)) {
+                        item->setEnabled(false);
+                        item->setToolTip(op == MATH_OP_EMA
+                                             ? targetLacksText(m_config->capacity(),
+                                                               TargetFeature::MovingAverages)
+                                         : (op >= MATH_OP_RATE && op <= MATH_OP_MINHOLD)
+                                             ? targetLacksText(m_config->capacity(),
+                                                               TargetFeature::MemoryMaths)
+                                             : QObject::tr("This configuration's target does "
+                                                           "not run this operation."));
+                    }
         if (m_row.op >= 0 && m_row.op < m_opCombo->count())
             m_opCombo->setCurrentIndex(m_row.op);
         opLayout->addWidget(m_opCombo, 1);
         mainLayout->addLayout(opLayout);
+        // What an operation that needs saying does, under the list.
+        m_opHint = new QLabel(this);
+        m_opHint->setWordWrap(true);
+        mainLayout->addWidget(m_opHint);
 
         // Input A group
-        auto *groupA = new QGroupBox(QObject::tr("Input A"), this);
-        buildInputGroup(groupA, m_aChannelRadio, m_aChannelEdit, m_aSelectButton,
+        m_groupA = new QGroupBox(QObject::tr("Input A"), this);
+        buildInputGroup(m_groupA, m_aChannelRadio, m_aChannelEdit, m_aSelectButton,
                         m_aConstRadio, m_aConstSpin);
         setChannelField(m_aChannelEdit, m_row.aChannel, m_config->catalog());
         m_aConstSpin->setValue(m_row.aConst);
@@ -63,7 +86,7 @@ public:
             m_aChannelRadio->setChecked(true);
         else
             m_aConstRadio->setChecked(true);
-        mainLayout->addWidget(groupA);
+        mainLayout->addWidget(m_groupA);
 
         // Input B group
         m_groupB = new QGroupBox(QObject::tr("Input B"), this);
@@ -168,14 +191,76 @@ public:
         updateEnables();
 
         // Only the operands the op reads are shown — the group boxes appear
-        // and disappear as the operation changes arity.
+        // and disappear as the operation changes arity — and an average's say
+        // what they are.
         auto updateArity = [this]() {
-            const int arity = mathOpArity(m_opCombo->currentIndex());
+            const int op = m_opCombo->currentIndex();
+            const int arity = mathOpArity(op);
+            // The ops with a memory (2.1.0) name their inputs too.
+            QString titleA = QObject::tr("Input A"), titleB = QObject::tr("Input B"), hint;
+            switch (op) {
+            case MATH_OP_EMA:
+                titleA = QObject::tr("Input A — the value averaged");
+                titleB = QObject::tr("Input B — the time constant, in seconds");
+                hint = QObject::tr("An exponential moving average: 100 times a second the output "
+                                   "moves toward A by a share of the gap, so B seconds after a "
+                                   "step in A it is 63 % of the way there, after 3 × B 95 %. "
+                                   "It starts at A's first value: for a received channel, when "
+                                   "its message first arrives.");
+                break;
+            case MATH_OP_RATE:
+                titleA = QObject::tr("Input A — the value whose rate is taken");
+                titleB = QObject::tr("Input B — smoothing, a time constant in seconds (0: none)");
+                hint = QObject::tr("How fast A changes, per second, worked out every 10 ms; with B "
+                                   "above 0 smoothed as a moving average over B seconds, which a "
+                                   "rate taken from a stepping value usually needs. 0 until A has "
+                                   "been read twice.");
+                break;
+            case MATH_OP_SLEW:
+                titleA = QObject::tr("Input A — the value followed");
+                titleB = QObject::tr("Input B — the most it moves a second");
+                hint = QObject::tr("Follows A, but moves no faster than B units a second: a "
+                                   "step in A becomes a ramp. B at 0 or below: A at once. It "
+                                   "starts at A's first value.");
+                break;
+            case MATH_OP_HOLD:
+                titleA = QObject::tr("Input A — the value held");
+                titleB = QObject::tr("Input B — follows A while above 0");
+                hint = QObject::tr("A while B is above 0; when B falls, the value A had then, "
+                                   "until B is above 0 again.");
+                break;
+            case MATH_OP_MAXHOLD:
+            case MATH_OP_MINHOLD:
+                titleA = QObject::tr("Input A — the value watched");
+                titleB = QObject::tr("Input B — starts again while above 0");
+                hint = (op == MATH_OP_MAXHOLD
+                            ? QObject::tr("The highest A since B was last above 0 (while it is "
+                                          "above 0, A). B at 0: the highest since the "
+                                          "configuration loaded.")
+                            : QObject::tr("The lowest A since B was last above 0 (while it is "
+                                          "above 0, A). B at 0: the lowest since the "
+                                          "configuration loaded."));
+                break;
+            default:
+                break;
+            }
+            m_groupA->setTitle(titleA);
+            m_groupB->setTitle(titleB);
             m_groupB->setVisible(arity >= 2);
             m_groupC->setVisible(arity >= 3);
+            m_opHint->setText(hint);
+            m_opHint->setVisible(!hint.isEmpty());
         };
         QObject::connect(m_opCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
                          this, updateArity);
+        // A new average starts with a time constant to change rather than the
+        // 0 that would average nothing.
+        QObject::connect(m_opCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                         [this](int op) {
+                             if (op == MATH_OP_EMA && m_bConstRadio->isChecked()
+                                 && m_bConstSpin->value() <= 0.0)
+                                 m_bConstSpin->setValue(1.0);
+                         });
         updateArity();
 
         QObject::connect(buttons, &QDialogButtonBox::accepted, this, [this]() { validateAndAccept(); });
@@ -230,6 +315,13 @@ private:
                                  QObject::tr("Please select a channel for Input C."));
             return;
         }
+        if (m_opCombo->currentIndex() == MATH_OP_EMA && m_bConstRadio->isChecked()
+            && m_bConstSpin->value() <= 0.0) {
+            QMessageBox::warning(this, QObject::tr("Math Channel"),
+                                 QObject::tr("The time constant (Input B) must be more than 0 "
+                                             "seconds: at 0 the output is Input A itself."));
+            return;
+        }
         if (channelField(m_destEdit).isEmpty()) {
             QMessageBox::warning(this, QObject::tr("Math Channel"),
                                  QObject::tr("Please select an output channel."));
@@ -254,6 +346,8 @@ private:
     MathRow m_row;
     ConfigPatch m_livePatch;
     QComboBox *m_opCombo = nullptr;
+    QLabel *m_opHint = nullptr;
+    QGroupBox *m_groupA = nullptr;
     QRadioButton *m_aChannelRadio = nullptr;
     QLineEdit *m_aChannelEdit = nullptr;
     QPushButton *m_aSelectButton = nullptr;
@@ -321,7 +415,7 @@ MathDialog::MathDialog(Configuration *config, QWidget *parent)
     m_tree->header()->setStretchLastSection(true);
     m_tree->setColumnWidth(0, 36);
     m_tree->setColumnWidth(1, 56);
-    m_tree->setColumnWidth(2, 110);
+    m_tree->setColumnWidth(2, 150);
     m_tree->setColumnWidth(3, 130);
     m_tree->setColumnWidth(4, 130);
     m_tree->setColumnWidth(5, 130);
@@ -399,7 +493,14 @@ QStringList MathDialog::opNames()
             tr("A = B"), tr("A ≠ B"),
             tr("Multiply-add (A × B + C)"), tr("Clamp (A between B and C)"),
             tr("Interpolate (A to B by C)"), tr("Select (A ? B : C)"),
-            tr("Wrap (A into B..C)")};
+            tr("Wrap (A into B..C)"),
+            tr("Exponential moving average (A over B s)"),
+            // A CAN Triple 2.0 from 2.1.0: the other ops with a memory.
+            tr("Rate of change (A per second, smoothed over B s)"),
+            tr("Slew limit (A at B per second)"),
+            tr("Hold (A while B > 0)"),
+            tr("Peak hold (highest A since B > 0)"),
+            tr("Trough hold (lowest A since B > 0)")};
 }
 
 void MathDialog::rebuild()
@@ -419,6 +520,7 @@ void MathDialog::rebuild()
         item->setText(0, QString::number(i + 1));
         item->setText(1, row.active ? tr("Yes") : tr("No"));
         item->setText(2, (row.op >= 0 && row.op < ops.size()) ? ops.at(row.op) : QString());
+        item->setToolTip(2, item->text(2)); // the whole name where the column cuts it short
         item->setText(3, inputText(row.aIsChannel, row.aChannel, row.aConst, catalog));
         item->setText(4, arity >= 2 ? inputText(row.bIsChannel, row.bChannel, row.bConst, catalog)
                                     : QString());

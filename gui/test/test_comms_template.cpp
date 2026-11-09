@@ -853,6 +853,7 @@ void testTheButtonsAreInTheAskedForOrder()
     CHECK(increasing);
 
     const QStringList expected{QStringLiteral("Select…"),   QStringLiteral("Import DBC…"),
+                               QStringLiteral("Export DBC…"), QStringLiteral("OBD-II…"),
                                QStringLiteral("New…"),      QStringLiteral("Edit…"),
                                QStringLiteral("Save…"),     QStringLiteral("Load…"),
                                QStringLiteral("↑ Move Up"), QStringLiteral("↓ Move Down"),
