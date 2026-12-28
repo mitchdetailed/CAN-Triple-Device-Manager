@@ -3,23 +3,28 @@
 [![build](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/actions/workflows/build.yml/badge.svg)](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/actions/workflows/build.yml)
 
 **A three-bus CAN gateway and calculation computer**, configured from Windows
-with the **CAN Triple Device Manager** — build messages and channels, add math,
+with the **Minton Performance Device Manager** — build messages and channels, add math,
 user conditions, counters, timers and lookup tables, transmit cyclically or on a
 condition, watch everything live, and program it into the device over a single
-USB cable.
+USB cable or a CAN-to-USB adapter.
 
 ## Download
 
-**[⬇ Download the latest installer](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/releases/latest/download/CANTripleDeviceManager-Setup_Windows_x64.exe)**
+**[⬇ Download the latest installer](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/releases/latest/download/MintonPerformanceDeviceManager-Setup_Windows_x64.exe)**
 — Windows 10/11, 64-bit. That link always fetches the current release; the
 [releases page](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/releases)
 has the notes for each one, and the earlier installers.
+
+> **Already have a CAN Triple on its original firmware (1.0.16 or earlier)?**
+> Version 1.4.2 can't configure it until you convert it once, which erases the
+> unit. Read the [release notes](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/releases/latest)
+> first, or stay on [version 1.3.0](https://github.com/mitchdetailed/CAN-Triple-Device-Manager/releases/tag/v1.3.0).
 
 One Setup installs everything:
 
 | | |
 |---|---|
-| **CAN Triple Device Manager** | the configuration software |
+| **Minton Performance Device Manager** | the configuration software |
 | **USB drivers** | installed automatically — the device just works when plugged in |
 | **Firmware** | the matching firmware release, ready to install from the app |
 | **Initial programming tool** | puts the firmware on a factory-fresh board over the same USB cable — and brings back an unresponsive one |
@@ -27,16 +32,15 @@ One Setup installs everything:
 > **Windows SmartScreen:** the installer is not yet code-signed, so the first
 > run may show *"Windows protected your PC"* with an unknown publisher. Click
 > **More info**, then **Run anyway**. The warning is about the missing
-> signature, not the software — the Device Manager's complete source is this
-> repository.
+> signature, not the software.
 
 ## Getting started
 
 1. Run the installer, then plug the CAN Triple in over USB.
-2. Open **CAN Triple Device Manager** and pick the device's COM port under
-   **Tools → Connection Settings…**
-3. Follow **[Getting Started](docs/getting-started.md)** — from first
-   connection to seeing live values.
+2. Open **Minton Performance Device Manager**, choose **Online → Connect…**,
+   pick the CAN Triple and click **Connect**.
+3. Press **F1** and follow Getting Started — from first connection to seeing
+   live values.
 
 New board fresh from the factory? Run **CAN Triple Initial Programming Tool**
 (in the Start Menu) once — it installs the bootloader and a starting firmware
@@ -47,8 +51,8 @@ happens.
 
 ## Documentation
 
-The full manual is in **[docs/](docs/README.md)** — the same manual the
-program ships offline under **Help → Contents (F1)**. Highlights:
+The manual for version 1.4.2 is built into the program (**F1**). The manual in
+**[docs/](docs/README.md)** is for version 1.3.0. Highlights:
 
 - **[Getting Started](docs/getting-started.md)** — first session, end to end
 - **[Messages & Sections](docs/communications.md)** — buses, messages, channels
@@ -59,8 +63,8 @@ program ships offline under **Help → Contents (F1)**. Highlights:
 
 ## Building from source
 
-The **Device Manager is open source**, and this repository is its complete
-source:
+The **Device Manager is open source**. This repository holds the complete
+source of version 1.3.0; the source of 1.4.2 is not published here yet:
 
 - **[gui/](gui/README.md)** — the Device Manager (Qt 6 / C++, CMake). Build
   instructions in its README. A fresh clone builds as-is; the release
